@@ -4,9 +4,10 @@ Sets up user workstations and host servers to use SSH certificates.
 
 The role has four sub-tasks. Each is opt-in via a boolean variable, so the same role works on both ends of the trust relationship:
 
-- `sign_host_key` — sign the server's host key with the host CA, install `HostCertificate` in `/etc/ssh/sshd_config`, and restart sshd.
-- `accept_user_ca` — install the user CA public key on a server and add `TrustedUserCAKeys` to `/etc/ssh/sshd_config`, so the server accepts user-cert-based logins.
-- `sign_user_key` — generate (if missing) an Ed25519 key on a workstation and sign it with the user CA, producing `~/.ssh/<name>-cert.pub`.
+- `sign_host_key` — fetch the server's public host key, sign it strictly on the Ansible control node (`delegate_to: localhost`, `become: false`, `no_log: true`), install only the resulting `-cert.pub`, validate
+  `sshd -t`, and restart sshd. The Host CA private key never touches the target host.
+- `accept_user_ca` — install the user CA public key on a server atomically, validate `sshd -t`, and add `TrustedUserCAKeys` to `/etc/ssh/sshd_config`, so the server accepts user-cert-based logins.
+- `sign_user_key` — generate (if missing) or read from `ssh-agent` an Ed25519 public key, sign it strictly on the control node with the user CA (`no_log: true`), and install `~/.ssh/<name>-cert.pub`.
 - `accept_host_ca` — add a `@cert-authority` line to the workstation's `~/.ssh/known_hosts` and append a `Host` stanza to `~/.ssh/config`.
 
 ## Requirements

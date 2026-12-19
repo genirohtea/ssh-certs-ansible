@@ -24,8 +24,3 @@
       ansible.builtin.include_tasks:
         file: "accept_host_ca.yml"
       when: accept_host_ca | bool
-
-  rescue:
-    - name: "SSH certificate setup failed"
-      ansible.builtin.set_fact:
-        task_failed: true
