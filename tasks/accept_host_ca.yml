@@ -6,35 +6,52 @@
     ca_key_type: "pubopenssh"
     ca_type: "hostca"
     user_ssh_key_filename: "{{ user }}-{{ env }}-{{ site }}"
+    _openssh_pubkey_regex: >-
+      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
 
   block:
-    - name: "Retrieving secrets using BWS"
-      block:
-        - name: "Get secret value"
-          ansible.builtin.set_fact:
-            ssh_key: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value }}"
+    - name: "Validate Host CA trust variables"
+      ansible.builtin.assert:
+        that:
+          - env is defined and env is string and (env | trim | length) > 0
+          - env == (env | trim)
+          - env is not regex('[\r\n]')
+          - site is defined and site is string and (site | trim | length) > 0
+          - site == (site | trim)
+          - site is not regex('[\r\n]')
+          - user is defined and user is string and (user | trim | length) > 0
+          - user == (user | trim)
+          - user is not regex('[\r\n]')
+          - domain is defined and domain is string and (domain | trim | length) > 0
+          - domain == (domain | trim)
+          - domain is not regex('[\r\n]')
+          - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
+          - bws_secret_ids[ca_type + '-' + ca_key_type] is string
+          - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
+        fail_msg: "Missing or invalid env, site, user, domain, or hostca-pubopenssh secret ID."
 
-      rescue:
-        - name: "Getting secrets from BWS failed"
-          ansible.builtin.set_fact:
-            task_failed: true
+    - name: "Retrieve Host CA public key from BWS"
+      ansible.builtin.set_fact:
+        _host_ca_pubkey: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | trim }}"
 
-    - name: Create secret CA private keytmp file with only my access
-      ansible.builtin.tempfile:
-        state: file
-        suffix: _ca_private_key
-      register: ssh_key_file
+    - name: "Validate Host CA public key format"
+      ansible.builtin.assert:
+        that:
+          - "_host_ca_pubkey is not regex('[\\r\\n]')"
+          - "_host_ca_pubkey is regex(_openssh_pubkey_regex)"
+        fail_msg: "Retrieved Host CA public key is not a valid single-line OpenSSH public key."
 
-    - name: Ensure file is only readable by me
+    - name: "Ensure ~/.ssh directory exists"
       ansible.builtin.file:
-        path: "{{ ssh_key_file.path }}"
-        mode: 0600
+        path: "~/.ssh"
+        state: directory
+        mode: "0700"
 
-    - name: Add cert authority for hostkey checking
+    - name: "Add cert authority for hostkey checking"
       ansible.builtin.blockinfile:
         path: "~/.ssh/known_hosts"
         create: true
-        mode: 0600
+        mode: "0600"
         marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} cert-authority {{ env }}/{{ site }} {{ domain }}"
         block: |
           # Purpose: tell the local ssh client to trust host certificates
@@ -44,13 +61,13 @@
           # Managed by the ssh-certs ansible role
           # Source: https://github.com/genirohtea/ssh-certs
           # Configured via: ansible/setup_user_workstation.sh (accept_host_ca tag)
-          @cert-authority {{ domain }} {{ ssh_key }}
+          @cert-authority {{ domain }} {{ _host_ca_pubkey }}
 
-    - name: Add host stanza to ssh config
+    - name: "Add host stanza to ssh config"
       ansible.builtin.blockinfile:
         path: "~/.ssh/config"
         create: true
-        mode: 0600
+        mode: "0600"
         marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} host-stanza {{ env }}/{{ site }} {{ domain }}"
         block: |
           # Purpose: host stanza auto-managed by the ssh-certs ansible role
@@ -70,15 +87,3 @@
             ControlPersist 600
             # We generally dont need agent forwarding and it adds a security risk
             ForwardAgent no
-  rescue:
-    - name: "Configuring to accept Host CA failed"
-      ansible.builtin.set_fact:
-        task_failed: true
-
-  always:
-    # Always delete the on-disk CA private key, even if signing failed
-    - name: Delete CA private key tempfile
-      ansible.builtin.file:
-        path: "{{ ssh_key_file.path }}"
-        state: absent
-      when: ssh_key_file.path is defined

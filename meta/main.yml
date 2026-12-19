@@ -1,5 +1,7 @@
 ---
 galaxy_info:
+  role_name: ssh_certificates
+  namespace: geniroh
   author: geniroh
   description: Sets up workstations and servers to use SSH certificates
 
