@@ -13,7 +13,11 @@
       ansible.builtin.assert:
         that:
           - env is defined and env is string and (env | trim | length) > 0
+          - env == (env | trim)
+          - env is not regex('[\r\n]')
           - site is defined and site is string and (site | trim | length) > 0
+          - site == (site | trim)
+          - site is not regex('[\r\n]')
           - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
           - bws_secret_ids[ca_type + '-' + ca_key_type] is string
           - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
@@ -51,7 +55,7 @@
           # Source: https://github.com/genirohtea/ssh-certs
           # Configured via: ansible/setup_host_server.sh (accept_user_ca tag)
           TrustedUserCAKeys {{ ca_public_key_path }}
-        insertafter: "HostCertificate"
+        insertbefore: BOF
         validate: "{{ sshd_binary }} -t -f %s"
       register: _sshd_trusted_ca_cfg
 

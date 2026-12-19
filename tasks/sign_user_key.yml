@@ -17,6 +17,12 @@
       ansible.builtin.assert:
         that:
           - user_key_source in ["generate", "agent"]
+          - env is defined and env is string and (env | trim | length) > 0
+          - env == (env | trim)
+          - env is not regex('[\r\n]')
+          - site is defined and site is string and (site | trim | length) > 0
+          - site == (site | trim)
+          - site is not regex('[\r\n]')
           - user is defined
           - user is string
           - (user | trim | length) > 0

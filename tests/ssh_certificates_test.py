@@ -151,6 +151,9 @@ class SshCertificatesSecurityTest(unittest.TestCase):
                 self.assertIn('validate: "{{ sshd_binary }} -t -f %s"', content)
                 self.assertIn('- "{{ sshd_binary }}"', content)
                 self.assertIn("- -t", content)
+                self.assertIn("insertbefore: BOF", content)
+                if filename == "sign_host_key.yml":
+                    self.assertIn("HostKey {{ host_key_path }}", content)
 
     def test_public_ca_tasks_do_not_create_private_key_tempfiles(self) -> None:
         """Public-key trust tasks should not create unused private-key tempfiles."""

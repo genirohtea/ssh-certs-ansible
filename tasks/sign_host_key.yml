@@ -13,6 +13,12 @@
     - name: "Validate required host certificate signing variables"
       ansible.builtin.assert:
         that:
+          - env is defined and env is string and (env | trim | length) > 0
+          - env == (env | trim)
+          - env is not regex('[\r\n]')
+          - site is defined and site is string and (site | trim | length) > 0
+          - site == (site | trim)
+          - site is not regex('[\r\n]')
           - identity is defined
           - identity is string
           - (identity | trim | length) > 0
@@ -31,7 +37,7 @@
           - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
           - bws_secret_ids[ca_type + '-' + ca_key_type] is string
           - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
-        fail_msg: "Missing or invalid identity, principals, expiry, or hostca-priopenssh secret ID."
+        fail_msg: "Missing or invalid env, site, identity, principals, expiry, or hostca-priopenssh secret ID."
 
     - name: "Check that host has pregenerated SSH private key"
       ansible.builtin.stat:
@@ -200,8 +206,9 @@
           # Managed by the ssh-certs ansible role
           # Source: https://github.com/genirohtea/ssh-certs
           # Configured via: ansible/setup_host_server.sh (sign_host_key tag)
+          HostKey {{ host_key_path }}
           HostCertificate {{ host_key_path }}-cert.pub
-        insertafter: "HostKey"
+        insertbefore: BOF
         validate: "{{ sshd_binary }} -t -f %s"
       register: _sshd_host_cert_cfg
 

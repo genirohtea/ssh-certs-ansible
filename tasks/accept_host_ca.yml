@@ -14,7 +14,11 @@
       ansible.builtin.assert:
         that:
           - env is defined and env is string and (env | trim | length) > 0
+          - env == (env | trim)
+          - env is not regex('[\r\n]')
           - site is defined and site is string and (site | trim | length) > 0
+          - site == (site | trim)
+          - site is not regex('[\r\n]')
           - user is defined and user is string and (user | trim | length) > 0
           - user == (user | trim)
           - user is not regex('[\r\n]')
