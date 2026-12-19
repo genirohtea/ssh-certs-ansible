@@ -5,13 +5,24 @@
   vars:
     ca_key_type: "priopenssh"
     ca_type: "userca"
-    user_ssh_key_filename: "{{ user }}-{{ env }}-{{ site }}"
+    user_ssh_key_filename: "{{ user }}-{{ env }}-{{ site }}{{ '-' + pqc_key_type if (pqc_auth_enabled | bool) else '' }}"
+    effective_user_key_type: "{{ pqc_key_type if (pqc_auth_enabled | bool) else user_key_type }}"
     # Comment on the agent-loaded key, e.g. set when adding via Bitwarden.
     # Format is two whitespace-separated tokens: "ssh-certs <filename>".
     agent_key_comment: "ssh-certs {{ user_ssh_key_filename }}"
     _user_cert_identity: "{{ identity | default(user, true) }}"
+    _effective_userca_secret_id: >-
+      {{
+        (
+          (pqc_ca_bws_secret_ids.get(ca_type + '-' + ca_key_type, '') | default('', true) | trim)
+          or (bws_secret_ids.get(ca_type + '-' + ca_key_type, '') | default('', true) | trim)
+        )
+        if (pqc_auth_enabled | bool)
+        else (bws_secret_ids.get(ca_type + '-' + ca_key_type, '') | default('', true) | trim)
+      }}
     _openssh_pubkey_regex: >-
-      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-mldsa(44-ed25519|65-p256|87-p384))[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+    _pqc_pubkey_regex: "^{{ pqc_key_algorithm | regex_escape }}[ \\t]+[A-Za-z0-9+/=]+([ \\t]+[^\\r\\n]*)?$"
   block:
     - name: "Validate required user certificate signing variables"
       ansible.builtin.assert:
@@ -19,6 +30,10 @@
           - user_key_source in ["generate", "agent"]
           - user_key_type is defined and user_key_type is string
           - user_key_type is match('^[A-Za-z0-9._@-]+$')
+          - pqc_auth_policy in ["prefer", "enforce"]
+          - pqc_key_type is defined and pqc_key_type is string and pqc_key_type is match('^[A-Za-z0-9._-]+$')
+          - pqc_key_algorithm is defined and pqc_key_algorithm is string and pqc_key_algorithm is match('^[A-Za-z0-9._@-]+$')
+          - pqc_cert_algorithm is defined and pqc_cert_algorithm is string and pqc_cert_algorithm is match('^[A-Za-z0-9._@-]+$')
           - env is defined and env is string and (env | trim | length) > 0
           - env == (env | trim)
           - env is not regex('[\r\n]')
@@ -44,10 +59,52 @@
           - (expiry | trim | length) > 0
           - expiry == (expiry | trim)
           - expiry is not regex('[\r\n]')
-          - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
-          - bws_secret_ids[ca_type + '-' + ca_key_type] is string
-          - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
-        fail_msg: "Missing or invalid user_key_source, user/identity, principals, expiry, or userca-priopenssh secret ID."
+          - (_effective_userca_secret_id | trim | length) > 0
+        fail_msg: "Missing or invalid user_key_source, PQC parameters, env, site, user/identity, principals, expiry, or userca-priopenssh secret ID."
+
+    - name: "Verify target and controller OpenSSH support composite PQC user keys and certificates"
+      when: pqc_auth_enabled | bool
+      block:
+        - name: "Query local ssh supported key algorithms"
+          ansible.builtin.command:
+            argv:
+              - ssh
+              - -Q
+              - key
+          register: local_ssh_available_keys
+          check_mode: false
+          changed_when: false
+
+        - name: "Assert target OpenSSH supports configured PQC composite algorithms"
+          ansible.builtin.assert:
+            that:
+              - pqc_key_algorithm in local_ssh_available_keys.stdout_lines
+              - pqc_cert_algorithm in local_ssh_available_keys.stdout_lines
+            fail_msg: >-
+              Local OpenSSH does not support {{ pqc_key_algorithm }} / {{ pqc_cert_algorithm }}.
+              Upgrade local OpenSSH to >= 10.6p2 before enabling pqc_auth_enabled.
+
+        - name: "Query controller ssh supported key algorithms"
+          ansible.builtin.command:
+            argv:
+              - ssh
+              - -Q
+              - key
+          delegate_to: localhost
+          connection: local
+          become: false
+          register: controller_ssh_available_keys
+          check_mode: false
+          changed_when: false
+
+        - name: "Assert controller OpenSSH supports configured PQC composite algorithms"
+          ansible.builtin.assert:
+            that:
+              - pqc_key_algorithm in controller_ssh_available_keys.stdout_lines
+              - pqc_cert_algorithm in controller_ssh_available_keys.stdout_lines
+            fail_msg: >-
+              Controller OpenSSH does not support {{ pqc_key_algorithm }} / {{ pqc_cert_algorithm }}.
+              Upgrade controller OpenSSH to >= 10.6p2 before signing composite PQC user certificates.
 
     - name: "Ensure target ~/.ssh directory exists"
       ansible.builtin.file:
@@ -56,10 +113,13 @@
         mode: "0700"
 
     # Flow A: generate a local keypair if one does not already exist.
+    # `backend: opensshbin` is required by community.crypto >= 3.5.1 for
+    # composite PQC key types such as `mldsa44-ed25519`.
     - name: "Generate a local OpenSSH keypair"
       community.crypto.openssh_keypair:
         path: "~/.ssh/{{ user_ssh_key_filename }}"
-        type: "{{ user_key_type }}"
+        type: "{{ effective_user_key_type }}"
+        backend: "{{ 'opensshbin' if (pqc_auth_enabled | bool) else 'auto' }}"
         mode: "0600"
         force: false
         comment: "Generated by ssh-certs ansible role (https://github.com/genirohtea/ssh-certs) for {{ user_ssh_key_filename }}"
@@ -67,8 +127,8 @@
       when: user_key_source == "generate"
 
     # Flow B: pull the user public key from the running ssh-agent (loaded from
-    # Bitwarden), matched by comment == agent_key_comment. The private key
-    # never touches disk.
+    # Bitwarden or native OpenSSH ssh-agent), matched by comment == agent_key_comment.
+    # The private key never touches disk.
     - name: "Pull user public key from ssh-agent"
       when: user_key_source == "agent"
       block:
@@ -104,6 +164,16 @@
           check_mode: false
           changed_when: false
 
+        - name: "Assert agent key matches configured PQC algorithm when enforcing"
+          ansible.builtin.assert:
+            that:
+              - _agent_pubkey.stdout is match('^' ~ (pqc_key_algorithm | regex_escape) ~ '[ \t]')
+            fail_msg: >-
+              pqc_auth_policy is 'enforce' but the ssh-agent key with comment '{{ agent_key_comment }}'
+              is not of type '{{ pqc_key_algorithm }}'. Note that Bitwarden Desktop SSH Agent does not
+              yet support composite PQC keys — use user_key_source=generate or native OpenSSH >= 10.6 ssh-agent.
+          when: (pqc_auth_enabled | bool) and (pqc_auth_policy == "enforce")
+
     - name: "Fetch generated user public key from target"
       ansible.builtin.slurp:
         src: "~/.ssh/{{ user_ssh_key_filename }}.pub"
@@ -122,7 +192,7 @@
       ansible.builtin.assert:
         that:
           - "_user_pubkey_text is not regex('[\\r\\n]')"
-          - "_user_pubkey_text is regex(_openssh_pubkey_regex)"
+          - "(_user_pubkey_text is regex(_openssh_pubkey_regex)) or (_user_pubkey_text is regex(_pqc_pubkey_regex))"
         fail_msg: "User SSH public key is not a valid single-line OpenSSH public key."
       when: _user_pubkey_text is defined
 
@@ -198,7 +268,7 @@
               - "{{ _user_cert_identity }}"
               - "{{ principals }}"
               - "{{ expiry }}"
-            stdin: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | regex_replace('\\r\\n?', '\\n') | trim }}\n"
+            stdin: "{{ lookup('community.general.bitwarden_secrets_manager', _effective_userca_secret_id | trim).value | regex_replace('\\r\\n?', '\\n') | trim }}\n"
           environment:
             SSH_ASKPASS_REQUIRE: "never"
           delegate_to: localhost

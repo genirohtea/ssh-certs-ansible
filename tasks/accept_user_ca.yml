@@ -6,8 +6,11 @@
     ca_key_type: "pubopenssh"
     ca_type: "userca"
     ca_public_key_path: "/etc/ssh/kvk-{{ service_name }}-{{ env }}-{{ site }}-{{ ca_type }}-{{ ca_key_type }}.pub"
+    _has_pqc_userca_pub: "{{ (pqc_ca_bws_secret_ids.get(ca_type + '-' + ca_key_type, '') | default('', true) | trim | length) > 0 }}"
+    _need_classical_userca_pub: "{{ (not (pqc_auth_enabled | bool)) or (pqc_auth_policy == 'prefer') or (not (_has_pqc_userca_pub | bool)) }}"
     _openssh_pubkey_regex: >-
-      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-mldsa(44-ed25519|65-p256|87-p384))[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+    _pqc_pubkey_regex: "^{{ pqc_key_algorithm | regex_escape }}[ \\t]+[A-Za-z0-9+/=]+([ \\t]+[^\\r\\n]*)?$"
   block:
     - name: "Validate User CA lookup variables"
       ansible.builtin.assert:
@@ -18,25 +21,82 @@
           - site is defined and site is string and (site | trim | length) > 0
           - site == (site | trim)
           - site is not regex('[\r\n]')
-          - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
-          - bws_secret_ids[ca_type + '-' + ca_key_type] is string
-          - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
-        fail_msg: "Missing or invalid env, site, or userca-pubopenssh secret ID."
+          - pqc_auth_policy in ["prefer", "enforce"]
+          - pqc_key_algorithm is defined and pqc_key_algorithm is string and pqc_key_algorithm is match('^[A-Za-z0-9._@-]+$')
+          - >-
+            (not (_need_classical_userca_pub | bool))
+            or (
+              bws_secret_ids[ca_type + '-' + ca_key_type] is defined
+              and bws_secret_ids[ca_type + '-' + ca_key_type] is string
+              and (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
+            )
+        fail_msg: "Missing or invalid env, site, PQC policy/algorithm, or userca-pubopenssh secret ID."
 
-    - name: "Retrieve User CA public key from BWS"
+    - name: "Verify server sshd supports composite PQC User CA signatures"
+      when: pqc_auth_enabled | bool
+      block:
+        - name: "Probe sshd support for configured PQC CA signature algorithm"
+          ansible.builtin.command:
+            argv:
+              - "{{ sshd_binary }}"
+              - -G
+              - -f
+              - /dev/null
+              - -o
+              - "CASignatureAlgorithms={{ pqc_key_algorithm }}"
+          register: sshd_pqc_ca_probe
+          check_mode: false
+          changed_when: false
+          failed_when: false
+
+        - name: "Assert server sshd supports configured PQC CA algorithm"
+          ansible.builtin.assert:
+            that:
+              - sshd_pqc_ca_probe.rc == 0
+            fail_msg: >-
+              Server sshd ({{ sshd_binary }}) does not support {{ pqc_key_algorithm }} for TrustedUserCAKeys.
+              Upgrade OpenSSH to >= 10.6p2 before enabling pqc_auth_enabled.
+
+    - name: "Retrieve classical User CA public key from BWS"
       ansible.builtin.set_fact:
         _user_ca_pubkey: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | trim }}"
+      when: _need_classical_userca_pub | bool
 
-    - name: "Validate User CA public key format"
+    - name: "Validate classical User CA public key format"
       ansible.builtin.assert:
         that:
           - "_user_ca_pubkey is not regex('[\\r\\n]')"
-          - "_user_ca_pubkey is regex(_openssh_pubkey_regex)"
-        fail_msg: "Retrieved User CA public key is not a valid single-line OpenSSH public key."
+          - "(_user_ca_pubkey is regex(_openssh_pubkey_regex)) or (_user_ca_pubkey is regex(_pqc_pubkey_regex))"
+        fail_msg: "Retrieved classical User CA public key is not a valid single-line OpenSSH public key."
+      when: _need_classical_userca_pub | bool
 
-    - name: "Install User CA public key atomically"
+    - name: "Retrieve PQC User CA public key from BWS"
+      ansible.builtin.set_fact:
+        _pqc_user_ca_pubkey: "{{ lookup('community.general.bitwarden_secrets_manager', pqc_ca_bws_secret_ids[ca_type + '-' + ca_key_type]).value | trim }}"
+      when: (pqc_auth_enabled | bool) and (_has_pqc_userca_pub | bool)
+
+    - name: "Validate PQC User CA public key format"
+      ansible.builtin.assert:
+        that:
+          - "_pqc_user_ca_pubkey is not regex('[\\r\\n]')"
+          - "(_pqc_user_ca_pubkey is regex(_openssh_pubkey_regex)) or (_pqc_user_ca_pubkey is regex(_pqc_pubkey_regex))"
+        fail_msg: "Retrieved PQC User CA public key is not a valid single-line OpenSSH public key."
+      when: (pqc_auth_enabled | bool) and (_has_pqc_userca_pub | bool)
+
+    - name: "Build TrustedUserCAKeys key list"
+      ansible.builtin.set_fact:
+        trusted_user_ca_keys: >-
+          {{
+            (
+              ([_pqc_user_ca_pubkey, _user_ca_pubkey] if pqc_auth_policy == 'prefer' else [_pqc_user_ca_pubkey])
+              if ((pqc_auth_enabled | bool) and (_has_pqc_userca_pub | bool))
+              else [_user_ca_pubkey]
+            ) | unique
+          }}
+
+    - name: "Install User CA public key(s) atomically"
       ansible.builtin.copy:
-        content: "{{ _user_ca_pubkey }}\n"
+        content: "{{ trusted_user_ca_keys | join('\n') }}\n"
         dest: "{{ ca_public_key_path }}"
         owner: root
         group: root
@@ -59,6 +119,22 @@
         validate: "{{ sshd_binary }} -t -f %s"
       register: _sshd_trusted_ca_cfg
 
+    - name: "Manage sshd_config CASignatureAlgorithms for PQC User CA signatures"
+      ansible.builtin.blockinfile:
+        path: "/etc/ssh/sshd_config"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} PQC User CA Algorithms {{ env }}/{{ site }}"
+        state: "{{ 'present' if (pqc_auth_enabled | bool) else 'absent' }}"
+        insertbefore: BOF
+        block: |
+          # Purpose: ensure sshd accepts and prefers/enforces composite PQC CA signatures
+          #   (explicitly required on OpenSSH 10.6p1 and for PQC-only enforcement).
+          # Managed by the ssh-certs ansible role
+          # Source: https://github.com/genirohtea/ssh-certs
+          # Policy: {{ pqc_auth_policy }}
+          CASignatureAlgorithms {{ '^' if pqc_auth_policy == 'prefer' else '' }}{{ pqc_key_algorithm }}
+        validate: "{{ sshd_binary }} -t -f %s"
+      register: _sshd_pqc_ca_alg_cfg
+
     - name: "Validate sshd configuration before restart"
       ansible.builtin.command:
         argv:
@@ -67,7 +143,10 @@
       changed_when: false
       when:
         - not ansible_check_mode
-        - (_user_ca_file.changed | default(false)) or (_sshd_trusted_ca_cfg.changed | default(false))
+        - >-
+          (_user_ca_file.changed | default(false))
+          or (_sshd_trusted_ca_cfg.changed | default(false))
+          or (_sshd_pqc_ca_alg_cfg.changed | default(false))
 
     - name: "Restart the sshd daemon"
       ansible.builtin.service:
@@ -75,4 +154,7 @@
         state: restarted
       when:
         - not ansible_check_mode
-        - (_user_ca_file.changed | default(false)) or (_sshd_trusted_ca_cfg.changed | default(false))
+        - >-
+          (_user_ca_file.changed | default(false))
+          or (_sshd_trusted_ca_cfg.changed | default(false))
+          or (_sshd_pqc_ca_alg_cfg.changed | default(false))

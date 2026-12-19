@@ -61,7 +61,8 @@ def test_sign_host_key_hardening_and_sshd_config_safety() -> None:
 
 def test_sign_user_key_parameterizes_key_type_and_keeps_controller_signing() -> None:
     text = _read_text("tasks/sign_user_key.yml")
-    assert 'type: "{{ user_key_type }}"' in text
+    assert "user_key_type" in text
+    assert 'type: "{{ effective_user_key_type }}"' in text
     assert "type: ed25519" not in text
     assert "no_log: true" in text
     assert "delegate_to: localhost" in text
