@@ -48,11 +48,17 @@ The Terraform configuration in this repo (`terraform/deployments/`) creates the 
 
 ### Optional vars (have defaults — override as needed)
 
-| Variable         | Default          | Notes                                                   |
-| ---------------- | ---------------- | ------------------------------------------------------- |
-| `service_name`   | `sshcerts`       | Namespacing prefix for vaults and markers               |
-| `sshd_binary`    | `/usr/sbin/sshd` | Path to `sshd` used for `-t` validation on target hosts |
-| `bws_secret_ids` | (placeholders)   | Replace with your own BWS secret UUIDs                  |
+| Variable               | Default                                 | Notes                                                                                       |
+| ---------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `service_name`         | `sshcerts`                              | Namespacing prefix for vaults and markers                                                   |
+| `sshd_binary`          | `/usr/sbin/sshd`                        | Path to `sshd` used for `-t` validation and capability probing on target hosts              |
+| `user_key_source`      | `agent`                                 | `agent` (pull from `ssh-agent`) or `generate` (create a local keypair)                      |
+| `user_key_type`        | `ed25519`                               | Key type for `user_key_source: generate`                                                    |
+| `host_key_path`        | `/etc/ssh/ssh_host_ed25519_key`         | Host private key path signed by `sign_host_key`                                             |
+| `pqc_kex_policy`       | `prefer`                                | Hybrid PQ KEX policy: `prefer` (`^` prefix), `enforce` (PQ-only), or `disabled`             |
+| `pqc_kex_algorithms`   | `mlkem768x25519-sha256`, `sntrup761...` | Candidate hybrid PQ KEX list, dynamically filtered against target OpenSSH capabilities      |
+| `pqc_warn_weak_crypto` | `true`                                  | Emit `WarnWeakCrypto yes` when supported by target OpenSSH (client >= 10.1, server >= 10.6) |
+| `bws_secret_ids`       | (placeholders)                          | Replace with your own BWS secret UUIDs                                                      |
 
 ## Dependencies
 
