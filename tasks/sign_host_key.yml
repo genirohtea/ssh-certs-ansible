@@ -5,8 +5,6 @@
   vars:
     ca_key_type: "priopenssh"
     ca_type: "hostca"
-    # Default Ed25519 host key path on standard Linux installs of OpenSSH
-    host_key_path: "/etc/ssh/ssh_host_ed25519_key"
     _openssh_pubkey_regex: >-
       ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
   block:
@@ -34,10 +32,18 @@
           - (expiry | trim | length) > 0
           - expiry == (expiry | trim)
           - expiry is not regex('[\r\n]')
+          - host_key_path is defined
+          - host_key_path is string
+          - (host_key_path | trim | length) > 0
+          - host_key_path == (host_key_path | trim)
+          - host_key_path is not regex('[\r\n]')
+          - pqc_kex_policy in ["prefer", "enforce", "disabled"]
+          - pqc_kex_algorithms is iterable and pqc_kex_algorithms is not string
+          - (pqc_kex_algorithms | reject('match', '^[A-Za-z0-9._@-]+$') | list | length) == 0
           - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
           - bws_secret_ids[ca_type + '-' + ca_key_type] is string
           - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
-        fail_msg: "Missing or invalid env, site, identity, principals, expiry, or hostca-priopenssh secret ID."
+        fail_msg: "Missing or invalid env, site, identity, principals, expiry, host_key_path, pqc_kex_policy/algorithms, or hostca-priopenssh secret ID."
 
     - name: "Check that host has pregenerated SSH private key"
       ansible.builtin.stat:
@@ -212,6 +218,82 @@
         validate: "{{ sshd_binary }} -t -f %s"
       register: _sshd_host_cert_cfg
 
+    - name: "Initialize server PQC KEX facts"
+      ansible.builtin.set_fact:
+        sshd_supported_pqc_kex: []
+        sshd_supports_warn_weak_crypto: false
+
+    - name: "Probe sshd hybrid post-quantum key exchange capabilities"
+      when: pqc_kex_policy != "disabled"
+      block:
+        - name: "Probe sshd support for candidate PQC KEX algorithms"
+          ansible.builtin.command:
+            argv:
+              - "{{ sshd_binary }}"
+              - -G
+              - -f
+              - /dev/null
+              - -o
+              - "KexAlgorithms={{ item }}"
+          loop: "{{ pqc_kex_algorithms }}"
+          register: sshd_kex_probes
+          check_mode: false
+          changed_when: false
+          failed_when: false
+
+        - name: "Compute sshd-supported PQC KEX algorithms"
+          ansible.builtin.set_fact:
+            sshd_supported_pqc_kex: >-
+              {{ sshd_kex_probes.results | selectattr('rc', 'equalto', 0) | map(attribute='item') | list }}
+
+        - name: "Assert sshd supports at least one PQC KEX algorithm when enforcing"
+          ansible.builtin.assert:
+            that:
+              - sshd_supported_pqc_kex | length > 0
+            fail_msg: >-
+              pqc_kex_policy is 'enforce' but sshd supports none of {{ pqc_kex_algorithms }}.
+              Upgrade OpenSSH to >= 9.0 (ideally >= 10.0 for mlkem768x25519-sha256).
+          when: pqc_kex_policy == "enforce"
+
+        - name: "Probe sshd support for WarnWeakCrypto"
+          ansible.builtin.command:
+            argv:
+              - "{{ sshd_binary }}"
+              - -G
+              - -f
+              - /dev/null
+              - -o
+              - WarnWeakCrypto=yes
+          register: sshd_warn_weak_crypto_probe
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when: pqc_warn_weak_crypto | bool
+
+        - name: "Record sshd WarnWeakCrypto support"
+          ansible.builtin.set_fact:
+            sshd_supports_warn_weak_crypto: "{{ (sshd_warn_weak_crypto_probe.rc | default(1)) == 0 }}"
+          when: pqc_warn_weak_crypto | bool
+
+    - name: "Manage sshd_config PQC KEX block"
+      ansible.builtin.blockinfile:
+        path: "/etc/ssh/sshd_config"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} PQC KEX {{ env }}/{{ site }}"
+        state: "{{ 'present' if (pqc_kex_policy != 'disabled' and (sshd_supported_pqc_kex | length > 0)) else 'absent' }}"
+        insertbefore: BOF
+        block: |
+          # Purpose: prefer or enforce hybrid post-quantum key exchange
+          #   (protects against Harvest-Now-Decrypt-Later attacks).
+          # Managed by the ssh-certs ansible role
+          # Source: https://github.com/genirohtea/ssh-certs
+          # Policy: {{ pqc_kex_policy }}
+          KexAlgorithms {{ '^' if pqc_kex_policy == 'prefer' else '' }}{{ sshd_supported_pqc_kex | join(',') }}
+          {% if (pqc_warn_weak_crypto | bool) and (sshd_supports_warn_weak_crypto | bool) %}
+          WarnWeakCrypto yes
+          {% endif %}
+        validate: "{{ sshd_binary }} -t -f %s"
+      register: _sshd_pqc_kex_cfg
+
     - name: "Validate sshd configuration and host certificate before restart"
       ansible.builtin.command:
         argv:
@@ -220,7 +302,10 @@
       changed_when: false
       when:
         - not ansible_check_mode
-        - (_host_cert_file.changed | default(false)) or (_sshd_host_cert_cfg.changed | default(false))
+        - >-
+          (_host_cert_file.changed | default(false))
+          or (_sshd_host_cert_cfg.changed | default(false))
+          or (_sshd_pqc_kex_cfg.changed | default(false))
 
     - name: "Restart the sshd daemon"
       ansible.builtin.service:
@@ -228,7 +313,10 @@
         state: restarted
       when:
         - not ansible_check_mode
-        - (_host_cert_file.changed | default(false)) or (_sshd_host_cert_cfg.changed | default(false))
+        - >-
+          (_host_cert_file.changed | default(false))
+          or (_sshd_host_cert_cfg.changed | default(false))
+          or (_sshd_pqc_kex_cfg.changed | default(false))
 
   always:
     # Always delete the controller-only signing directory, even if any task failed.

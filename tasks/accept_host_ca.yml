@@ -25,6 +25,9 @@
           - domain is defined and domain is string and (domain | trim | length) > 0
           - domain == (domain | trim)
           - domain is not regex('[\r\n]')
+          - pqc_kex_policy in ["prefer", "enforce", "disabled"]
+          - pqc_kex_algorithms is iterable and pqc_kex_algorithms is not string
+          - (pqc_kex_algorithms | reject('match', '^[A-Za-z0-9._@-]+$') | list | length) == 0
           - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
           - bws_secret_ids[ca_type + '-' + ca_key_type] is string
           - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
@@ -40,6 +43,59 @@
           - "_host_ca_pubkey is not regex('[\\r\\n]')"
           - "_host_ca_pubkey is regex(_openssh_pubkey_regex)"
         fail_msg: "Retrieved Host CA public key is not a valid single-line OpenSSH public key."
+
+    - name: "Initialize client PQC KEX facts"
+      ansible.builtin.set_fact:
+        ssh_supported_pqc_kex: []
+        ssh_supports_warn_weak_crypto: false
+
+    - name: "Probe local ssh client PQC KEX capabilities"
+      when: pqc_kex_policy != "disabled"
+      block:
+        - name: "Query ssh client supported KEX algorithms"
+          ansible.builtin.command:
+            argv:
+              - ssh
+              - -Q
+              - kex
+          register: ssh_available_kex
+          check_mode: false
+          changed_when: false
+
+        - name: "Compute client-supported PQC KEX algorithms"
+          ansible.builtin.set_fact:
+            ssh_supported_pqc_kex: >-
+              {{ pqc_kex_algorithms | select('in', ssh_available_kex.stdout_lines) | list }}
+
+        - name: "Assert ssh client supports at least one PQC KEX algorithm when enforcing"
+          ansible.builtin.assert:
+            that:
+              - ssh_supported_pqc_kex | length > 0
+            fail_msg: >-
+              pqc_kex_policy is 'enforce' but local ssh supports none of {{ pqc_kex_algorithms }}.
+              Upgrade OpenSSH to >= 9.0 (ideally >= 10.0 for mlkem768x25519-sha256).
+          when: pqc_kex_policy == "enforce"
+
+        - name: "Probe ssh client support for WarnWeakCrypto"
+          ansible.builtin.command:
+            argv:
+              - ssh
+              - -F
+              - /dev/null
+              - -G
+              - -o
+              - WarnWeakCrypto=yes
+              - localhost
+          register: ssh_warn_weak_crypto_probe
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when: pqc_warn_weak_crypto | bool
+
+        - name: "Record WarnWeakCrypto support"
+          ansible.builtin.set_fact:
+            ssh_supports_warn_weak_crypto: "{{ (ssh_warn_weak_crypto_probe.rc | default(1)) == 0 }}"
+          when: pqc_warn_weak_crypto | bool
 
     - name: "Ensure ~/.ssh directory exists"
       ansible.builtin.file:
@@ -80,6 +136,12 @@
             CertificateFile ~/.ssh/{{ user_ssh_key_filename }}-cert.pub
           {% if user_key_source == "generate" %}
             IdentityFile ~/.ssh/{{ user_ssh_key_filename }}
+          {% endif %}
+          {% if (pqc_kex_policy != "disabled") and (ssh_supported_pqc_kex | length > 0) %}
+            KexAlgorithms {{ '^' if pqc_kex_policy == 'prefer' else '' }}{{ ssh_supported_pqc_kex | join(',') }}
+          {% endif %}
+          {% if (pqc_kex_policy != "disabled") and (pqc_warn_weak_crypto | bool) and (ssh_supports_warn_weak_crypto | bool) %}
+            WarnWeakCrypto yes
           {% endif %}
             AddKeysToAgent yes
             # Multiplex connections since we use ansible quite a bit

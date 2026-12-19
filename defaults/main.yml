@@ -18,8 +18,37 @@ accept_user_ca: false
 #   "agent"    — pull the matching public key from the running ssh-agent (matched
 #                by comment == "ssh-certs {{ user }}-{{ env }}-{{ site }}");
 #                private key never touches disk. Fails if no such key is loaded.
-#   "generate" — create an Ed25519 keypair on disk if one does not already exist
+#   "generate" — create a keypair of type `user_key_type` on disk if one does
+#                not already exist
 user_key_source: "agent"
+
+# Key type used when `user_key_source == "generate"` (e.g. "ed25519", "ecdsa",
+# "rsa", or "mldsa44-ed25519" in Phase 2 on OpenSSH >= 10.6).
+user_key_type: "ed25519"
+
+# Path to the server's SSH host private key signed by sign_host_key.
+host_key_path: "/etc/ssh/ssh_host_ed25519_key"
+
+# Post-Quantum Key Exchange (KEX) hardening policy for sshd_config and ~/.ssh/config:
+#   "prefer"   — prepend `^` so supported hybrid PQ KEX algorithms are negotiated
+#                first while keeping classical fallback for older peers.
+#   "enforce"  — restrict KexAlgorithms exclusively to supported hybrid PQ KEX
+#                algorithms (fails if the host's OpenSSH supports none).
+#   "disabled" — do not manage KexAlgorithms or WarnWeakCrypto.
+pqc_kex_policy: "prefer"
+
+# Ordered list of hybrid post-quantum KEX algorithms to configure.
+# Filtered dynamically against the host's OpenSSH capabilities so OpenSSH 9.x
+# hosts safely use sntrup761x25519-sha512@openssh.com and OpenSSH >= 10.0 hosts
+# prefer mlkem768x25519-sha256.
+pqc_kex_algorithms:
+  - "mlkem768x25519-sha256"
+  - "sntrup761x25519-sha512"
+  - "sntrup761x25519-sha512@openssh.com"
+
+# Emit `WarnWeakCrypto yes` when supported by the target OpenSSH binary
+# (client >= 10.1, server >= 10.6) and `pqc_kex_policy != "disabled"`.
+pqc_warn_weak_crypto: true
 
 # BWS secret IDs for the SSH CA keys, keyed by "{{ ca_type }}-{{ ca_key_type }}".
 # These default values point at the original genirohtea/ssh-certs deployment.
