@@ -48,17 +48,29 @@ The Terraform configuration in this repo (`terraform/deployments/`) creates the 
 
 ### Optional vars (have defaults — override as needed)
 
-| Variable               | Default                                 | Notes                                                                                       |
-| ---------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `service_name`         | `sshcerts`                              | Namespacing prefix for vaults and markers                                                   |
-| `sshd_binary`          | `/usr/sbin/sshd`                        | Path to `sshd` used for `-t` validation and capability probing on target hosts              |
-| `user_key_source`      | `agent`                                 | `agent` (pull from `ssh-agent`) or `generate` (create a local keypair)                      |
-| `user_key_type`        | `ed25519`                               | Key type for `user_key_source: generate`                                                    |
-| `host_key_path`        | `/etc/ssh/ssh_host_ed25519_key`         | Host private key path signed by `sign_host_key`                                             |
-| `pqc_kex_policy`       | `prefer`                                | Hybrid PQ KEX policy: `prefer` (`^` prefix), `enforce` (PQ-only), or `disabled`             |
-| `pqc_kex_algorithms`   | `mlkem768x25519-sha256`, `sntrup761...` | Candidate hybrid PQ KEX list, dynamically filtered against target OpenSSH capabilities      |
-| `pqc_warn_weak_crypto` | `true`                                  | Emit `WarnWeakCrypto yes` when supported by target OpenSSH (client >= 10.1, server >= 10.6) |
-| `bws_secret_ids`       | (placeholders)                          | Replace with your own BWS secret UUIDs                                                      |
+| Variable                   | Default                                 | Notes                                                                                                   |
+| -------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `service_name`             | `sshcerts`                              | Namespacing prefix for vaults and markers                                                               |
+| `sshd_binary`              | `/usr/sbin/sshd`                        | Path to `sshd` used for `-t` validation and capability probing on target hosts                          |
+| `user_key_source`          | `agent`                                 | `agent` (pull from `ssh-agent`) or `generate` (create a local keypair)                                  |
+| `user_key_type`            | `ed25519`                               | Key type for `user_key_source: generate`                                                                |
+| `host_key_path`            | `/etc/ssh/ssh_host_ed25519_key`         | Host private key path signed by `sign_host_key`                                                         |
+| `pqc_kex_policy`           | `prefer`                                | Hybrid PQ KEX policy: `prefer` (`^` prefix), `enforce` (PQ-only), or `disabled`                         |
+| `pqc_kex_algorithms`       | `mlkem768x25519-sha256`, `sntrup761...` | Candidate hybrid PQ KEX list, dynamically filtered against target OpenSSH capabilities                  |
+| `pqc_warn_weak_crypto`     | `true`                                  | Emit `WarnWeakCrypto yes` when supported by target OpenSSH (client >= 10.1, server >= 10.6)             |
+| `pqc_auth_enabled`         | `false`                                 | Enable composite PQC keys and certificates (requires OpenSSH >= 10.6p2 and `community.crypto >= 3.5.1`) |
+| `pqc_auth_policy`          | `prefer`                                | `prefer` (dual-stack with `^` prefix) or `enforce` (PQC-only algorithms and CA trust anchors)           |
+| `pqc_key_type`             | `mldsa44-ed25519`                       | Composite key type for `ssh-keygen -t` / `openssh_keypair` (ready for `mldsa87-p384` when released)     |
+| `pqc_key_algorithm`        | `ssh-mldsa44-ed25519`                   | Composite public-key and CA signature algorithm name                                                    |
+| `pqc_cert_algorithm`       | `ssh-mldsa44-ed25519-cert`              | Composite SSH certificate algorithm name                                                                |
+| `pqc_host_key_path`        | `/etc/ssh/ssh_host_mldsa44_ed25519_key` | Server PQC host private key path                                                                        |
+| `pqc_generate_host_key`    | `true`                                  | Auto-generate `pqc_host_key_path` when missing and `pqc_auth_enabled: true`                             |
+| `pqc_dual_stack_host_cert` | `true`                                  | Keep classical host cert alongside PQC host cert in `prefer` mode for zero-lockout migration            |
+| `pqc_ca_bws_secret_ids`    | `{}`                                    | Optional BWS secret UUIDs for a parallel PQC CA (falls back to `bws_secret_ids` when empty)             |
+| `bws_secret_ids`           | (placeholders)                          | Replace with your own BWS secret UUIDs                                                                  |
+
+> **Bitwarden Desktop SSH Agent note:** Bitwarden's SSH agent does not yet support composite PQC keys (`ssh-mldsa44-ed25519`). For end-to-end PQC user authentication, use `user_key_source: "generate"` or native
+> OpenSSH >= 10.6 `ssh-agent`.
 
 ## Dependencies
 

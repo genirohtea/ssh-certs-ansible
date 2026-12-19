@@ -5,8 +5,15 @@
   vars:
     ca_key_type: "priopenssh"
     ca_type: "hostca"
+    sign_classical_host_cert: "{{ (not (pqc_auth_enabled | bool)) or ((pqc_dual_stack_host_cert | bool) and pqc_auth_policy == 'prefer') }}"
+    _effective_pqc_hostca_secret_id: >-
+      {{
+        (pqc_ca_bws_secret_ids.get(ca_type + '-' + ca_key_type, '') | default('', true) | trim)
+        or (bws_secret_ids.get(ca_type + '-' + ca_key_type, '') | default('', true) | trim)
+      }}
     _openssh_pubkey_regex: >-
-      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-mldsa(44-ed25519|65-p256|87-p384))[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+    _pqc_pubkey_regex: "^{{ pqc_key_algorithm | regex_escape }}[ \\t]+[A-Za-z0-9+/=]+([ \\t]+[^\\r\\n]*)?$"
   block:
     - name: "Validate required host certificate signing variables"
       ansible.builtin.assert:
@@ -40,45 +47,167 @@
           - pqc_kex_policy in ["prefer", "enforce", "disabled"]
           - pqc_kex_algorithms is iterable and pqc_kex_algorithms is not string
           - (pqc_kex_algorithms | reject('match', '^[A-Za-z0-9._@-]+$') | list | length) == 0
-          - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
-          - bws_secret_ids[ca_type + '-' + ca_key_type] is string
-          - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
-        fail_msg: "Missing or invalid env, site, identity, principals, expiry, host_key_path, pqc_kex_policy/algorithms, or hostca-priopenssh secret ID."
+          - pqc_auth_policy in ["prefer", "enforce"]
+          - pqc_key_type is defined and pqc_key_type is string and pqc_key_type is match('^[A-Za-z0-9._-]+$')
+          - pqc_key_algorithm is defined and pqc_key_algorithm is string and pqc_key_algorithm is match('^[A-Za-z0-9._@-]+$')
+          - pqc_cert_algorithm is defined and pqc_cert_algorithm is string and pqc_cert_algorithm is match('^[A-Za-z0-9._@-]+$')
+          - >-
+            (not (pqc_auth_enabled | bool))
+            or (
+              pqc_host_key_path is defined
+              and pqc_host_key_path is string
+              and (pqc_host_key_path | trim | length) > 0
+              and pqc_host_key_path == (pqc_host_key_path | trim)
+              and pqc_host_key_path is not regex('[\r\n]')
+            )
+          - >-
+            (not (sign_classical_host_cert | bool))
+            or (
+              bws_secret_ids[ca_type + '-' + ca_key_type] is defined
+              and bws_secret_ids[ca_type + '-' + ca_key_type] is string
+              and (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
+            )
+          - (not (pqc_auth_enabled | bool)) or ((_effective_pqc_hostca_secret_id | trim | length) > 0)
+        fail_msg: "Missing or invalid env, site, identity, principals, expiry, host key path, PQC parameters, or hostca-priopenssh secret ID."
 
-    - name: "Check that host has pregenerated SSH private key"
-      ansible.builtin.stat:
-        path: "{{ host_key_path }}"
-      register: _host_privkey_stat
+    - name: "Prepare classical host key for controller signing"
+      when: sign_classical_host_cert | bool
+      block:
+        - name: "Check that host has pregenerated SSH private key"
+          ansible.builtin.stat:
+            path: "{{ host_key_path }}"
+          register: _host_privkey_stat
 
-    - name: "Check that host has pregenerated SSH public key"
-      ansible.builtin.stat:
-        path: "{{ host_key_path }}.pub"
-      register: _host_pubkey_stat
+        - name: "Check that host has pregenerated SSH public key"
+          ansible.builtin.stat:
+            path: "{{ host_key_path }}.pub"
+          register: _host_pubkey_stat
 
-    - name: "Assert that host has pregenerated SSH keypair"
-      ansible.builtin.assert:
-        that:
-          - _host_privkey_stat.stat.exists
-          - _host_privkey_stat.stat.isreg
-          - _host_pubkey_stat.stat.exists
-          - _host_pubkey_stat.stat.isreg
-        fail_msg: "Host SSH keypair ({{ host_key_path }} and {{ host_key_path }}.pub) does not exist."
+        - name: "Assert that host has pregenerated SSH keypair"
+          ansible.builtin.assert:
+            that:
+              - _host_privkey_stat.stat.exists
+              - _host_privkey_stat.stat.isreg
+              - _host_pubkey_stat.stat.exists
+              - _host_pubkey_stat.stat.isreg
+            fail_msg: "Host SSH keypair ({{ host_key_path }} and {{ host_key_path }}.pub) does not exist."
 
-    - name: "Fetch host SSH public key from target host"
-      ansible.builtin.slurp:
-        src: "{{ host_key_path }}.pub"
-      register: _host_pubkey_slurp
+        - name: "Fetch host SSH public key from target host"
+          ansible.builtin.slurp:
+            src: "{{ host_key_path }}.pub"
+          register: _host_pubkey_slurp
 
-    - name: "Validate fetched host SSH public key format"
-      ansible.builtin.assert:
-        that:
-          - "(_host_pubkey_slurp.content | b64decode | trim) is not regex('[\\r\\n]')"
-          - "(_host_pubkey_slurp.content | b64decode | trim) is regex(_openssh_pubkey_regex)"
-        fail_msg: "Fetched {{ host_key_path }}.pub is not a valid single-line OpenSSH public key."
+        - name: "Validate fetched host SSH public key format"
+          ansible.builtin.assert:
+            that:
+              - "(_host_pubkey_slurp.content | b64decode | trim) is not regex('[\\r\\n]')"
+              - "(_host_pubkey_slurp.content | b64decode | trim) is regex(_openssh_pubkey_regex)"
+            fail_msg: "Fetched {{ host_key_path }}.pub is not a valid single-line OpenSSH public key."
+
+    - name: "Prepare composite PQC host key for controller signing"
+      when: pqc_auth_enabled | bool
+      block:
+        - name: "Probe sshd support for composite PQC host key and certificate algorithms"
+          ansible.builtin.command:
+            argv:
+              - "{{ sshd_binary }}"
+              - -G
+              - -f
+              - /dev/null
+              - -o
+              - "HostKeyAlgorithms={{ pqc_cert_algorithm }},{{ pqc_key_algorithm }}"
+          register: sshd_pqc_hostkey_probe
+          check_mode: false
+          changed_when: false
+          failed_when: false
+
+        - name: "Assert sshd supports configured PQC composite key and certificate algorithms"
+          ansible.builtin.assert:
+            that:
+              - sshd_pqc_hostkey_probe.rc == 0
+            fail_msg: >-
+              Target host sshd ({{ sshd_binary }}) does not support {{ pqc_key_algorithm }} / {{ pqc_cert_algorithm }}.
+              OpenSSH >= 10.6p2 is required (OpenSSH 10.4/10.5 experimental @openssh.com names are incompatible).
+
+        - name: "Query controller ssh supported key algorithms for PQC host signing"
+          ansible.builtin.command:
+            argv:
+              - ssh
+              - -Q
+              - key
+          delegate_to: localhost
+          connection: local
+          become: false
+          register: controller_ssh_available_keys
+          check_mode: false
+          changed_when: false
+
+        - name: "Assert controller OpenSSH supports configured PQC composite algorithms"
+          ansible.builtin.assert:
+            that:
+              - pqc_key_algorithm in controller_ssh_available_keys.stdout_lines
+              - pqc_cert_algorithm in controller_ssh_available_keys.stdout_lines
+            fail_msg: >-
+              Controller OpenSSH does not support {{ pqc_key_algorithm }} / {{ pqc_cert_algorithm }}.
+              Upgrade controller OpenSSH to >= 10.6p2 before signing composite PQC host certificates.
+
+        - name: "Check whether PQC host key exists"
+          ansible.builtin.stat:
+            path: "{{ pqc_host_key_path }}"
+          register: pqc_host_key_stat
+
+        - name: "Generate PQC composite host key if missing"
+          ansible.builtin.command:
+            argv:
+              - ssh-keygen
+              - -t
+              - "{{ pqc_key_type }}"
+              - -f
+              - "{{ pqc_host_key_path }}"
+              - -N
+              - ""
+            creates: "{{ pqc_host_key_path }}"
+          when: (not pqc_host_key_stat.stat.exists) and (pqc_generate_host_key | bool)
+
+        - name: "Check PQC host private key before signing"
+          ansible.builtin.stat:
+            path: "{{ pqc_host_key_path }}"
+          register: pqc_host_key_after
+
+        - name: "Check PQC host public key before signing"
+          ansible.builtin.stat:
+            path: "{{ pqc_host_key_path }}.pub"
+          register: pqc_host_pubkey_after
+
+        - name: "Assert PQC host keypair exists"
+          ansible.builtin.assert:
+            that:
+              - pqc_host_key_after.stat.exists
+              - pqc_host_key_after.stat.isreg
+              - pqc_host_pubkey_after.stat.exists
+              - pqc_host_pubkey_after.stat.isreg
+            fail_msg: "PQC host SSH keypair ({{ pqc_host_key_path }} and {{ pqc_host_key_path }}.pub) does not exist."
+          when: not (ansible_check_mode and (pqc_generate_host_key | bool) and (not pqc_host_key_stat.stat.exists))
+
+        - name: "Fetch PQC host SSH public key from target host"
+          ansible.builtin.slurp:
+            src: "{{ pqc_host_key_path }}.pub"
+          register: _pqc_host_pubkey_slurp
+          when: pqc_host_pubkey_after.stat.exists
+
+        - name: "Validate fetched PQC host SSH public key format"
+          ansible.builtin.assert:
+            that:
+              - "(_pqc_host_pubkey_slurp.content | b64decode | trim) is not regex('[\\r\\n]')"
+              - >-
+                ((_pqc_host_pubkey_slurp.content | b64decode | trim) is regex(_openssh_pubkey_regex))
+                or ((_pqc_host_pubkey_slurp.content | b64decode | trim) is regex(_pqc_pubkey_regex))
+            fail_msg: "Fetched {{ pqc_host_key_path }}.pub is not a valid single-line OpenSSH public key."
+          when: _pqc_host_pubkey_slurp is defined and _pqc_host_pubkey_slurp.content is defined
 
     # Skip CA private-key retrieval and signing during --check so check mode
     # never touches BWS private keys or crashes on skipped controller tempfiles.
-    - name: "Sign host public key on controller and install certificate"
+    - name: "Sign host public key(s) on controller and install certificate(s)"
       when: not ansible_check_mode
       block:
         - name: "Create controller-only temporary directory for host key signing"
@@ -101,110 +230,229 @@
           become: false
           changed_when: false
 
-        - name: "Stage fetched host public key on controller"
-          ansible.builtin.copy:
-            content: "{{ _host_pubkey_slurp.content | b64decode | trim }}\n"
-            dest: "{{ _hostca_tmpdir.path }}/host.pub"
-            mode: "0644"
-          delegate_to: localhost
-          connection: local
-          become: false
-          changed_when: false
+        - name: "Sign classical host public key on controller and install certificate"
+          when: sign_classical_host_cert | bool
+          block:
+            - name: "Stage fetched host public key on controller"
+              ansible.builtin.copy:
+                content: "{{ _host_pubkey_slurp.content | b64decode | trim }}\n"
+                dest: "{{ _hostca_tmpdir.path }}/host.pub"
+                mode: "0644"
+              delegate_to: localhost
+              connection: local
+              become: false
+              changed_when: false
 
-        - name: "Independently verify fetched host public key on controller"
-          ansible.builtin.command:
-            argv:
-              - ssh-keygen
-              - -E
-              - sha256
-              - -l
-              - -f
-              - "{{ _hostca_tmpdir.path }}/host.pub"
-          delegate_to: localhost
-          connection: local
-          become: false
-          changed_when: false
-          register: _host_pubkey_fingerprint
+            - name: "Independently verify fetched host public key on controller"
+              ansible.builtin.command:
+                argv:
+                  - ssh-keygen
+                  - -E
+                  - sha256
+                  - -l
+                  - -f
+                  - "{{ _hostca_tmpdir.path }}/host.pub"
+              delegate_to: localhost
+              connection: local
+              become: false
+              changed_when: false
+              register: _host_pubkey_fingerprint
 
-        # Write the Host CA private key from stdin, sign, and unlink in one
-        # controller-only process with trap cleanup on EXIT/INT/TERM. The key
-        # never touches the target host, host facts, or Ansible copy tempfiles.
-        - name: "Sign the host SSH public key on the controller"
-          ansible.builtin.command:
-            argv:
-              - /bin/sh
-              - -eu
-              - -c
-              - >-
-                umask 077;
-                ca_key="$1/ca_key";
-                trap 'rm -f -- "$ca_key"' EXIT INT TERM;
-                cat > "$ca_key";
-                chmod 0600 "$ca_key";
-                ssh-keygen -s "$ca_key" -I "$2" -h -n "$3" -V "$4" -- "$1/host.pub";
-                rm -f -- "$ca_key"
-              - _
-              - "{{ _hostca_tmpdir.path }}"
-              - "{{ identity }}"
-              - "{{ principals }}"
-              - "{{ expiry }}"
-            stdin: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | regex_replace('\\r\\n?', '\\n') | trim }}\n"
-          environment:
-            SSH_ASKPASS_REQUIRE: "never"
-          delegate_to: localhost
-          connection: local
-          become: false
-          changed_when: true
-          no_log: true
-          diff: false
+            # Write the Host CA private key from stdin, sign, and unlink in one
+            # controller-only process with trap cleanup on EXIT/INT/TERM. The key
+            # never touches the target host, host facts, or Ansible copy tempfiles.
+            - name: "Sign the host SSH public key on the controller"
+              ansible.builtin.command:
+                argv:
+                  - /bin/sh
+                  - -eu
+                  - -c
+                  - >-
+                    umask 077;
+                    ca_key="$1/ca_key";
+                    trap 'rm -f -- "$ca_key"' EXIT INT TERM;
+                    cat > "$ca_key";
+                    chmod 0600 "$ca_key";
+                    ssh-keygen -s "$ca_key" -I "$2" -h -n "$3" -V "$4" -- "$1/host.pub";
+                    rm -f -- "$ca_key"
+                  - _
+                  - "{{ _hostca_tmpdir.path }}"
+                  - "{{ identity }}"
+                  - "{{ principals }}"
+                  - "{{ expiry }}"
+                stdin: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | regex_replace('\\r\\n?', '\\n') | trim }}\n"
+              environment:
+                SSH_ASKPASS_REQUIRE: "never"
+              delegate_to: localhost
+              connection: local
+              become: false
+              changed_when: true
+              no_log: true
+              diff: false
 
-        - name: "Inspect signed host SSH certificate on controller"
-          ansible.builtin.command:
-            argv:
-              - ssh-keygen
-              - -E
-              - sha256
-              - -L
-              - -f
-              - "{{ _hostca_tmpdir.path }}/host-cert.pub"
-          delegate_to: localhost
-          connection: local
-          become: false
-          changed_when: false
-          register: _signed_host_cert_inspect
+            - name: "Inspect signed host SSH certificate on controller"
+              ansible.builtin.command:
+                argv:
+                  - ssh-keygen
+                  - -E
+                  - sha256
+                  - -L
+                  - -f
+                  - "{{ _hostca_tmpdir.path }}/host-cert.pub"
+              delegate_to: localhost
+              connection: local
+              become: false
+              changed_when: false
+              register: _signed_host_cert_inspect
 
-        - name: "Verify signed host certificate binds the fetched host public key"
-          ansible.builtin.assert:
-            that:
-              - "_signed_host_cert_inspect.stdout is regex('(?m)^[ \\t]*Type:[ \\t]+\\S+[ \\t]+host certificate$')"
-              - "(_host_pubkey_fingerprint.stdout.split()[1]) is match('^SHA256:')"
-              - "_signed_host_cert_inspect.stdout is regex('(?m)^[ \\t]*Public key:[ \\t]+\\S+[ \\t]+' ~ (_host_pubkey_fingerprint.stdout.split()[1] | regex_escape) ~ '$')"
-            fail_msg: "Signed host certificate failed verification against the fetched host public key."
+            - name: "Verify signed host certificate binds the fetched host public key"
+              ansible.builtin.assert:
+                that:
+                  - "_signed_host_cert_inspect.stdout is regex('(?m)^[ \\t]*Type:[ \\t]+\\S+[ \\t]+host certificate$')"
+                  - "(_host_pubkey_fingerprint.stdout.split()[1]) is match('^SHA256:')"
+                  - "_signed_host_cert_inspect.stdout is regex('(?m)^[ \\t]*Public key:[ \\t]+\\S+[ \\t]+' ~ (_host_pubkey_fingerprint.stdout.split()[1] | regex_escape) ~ '$')"
+                fail_msg: "Signed host certificate failed verification against the fetched host public key."
 
-        - name: "Install signed host SSH certificate on target host"
-          ansible.builtin.copy:
-            src: "{{ _hostca_tmpdir.path }}/host-cert.pub"
-            dest: "{{ host_key_path }}-cert.pub"
-            owner: root
-            group: root
-            mode: "0644"
-          register: _host_cert_file
+            - name: "Install signed host SSH certificate on target host"
+              ansible.builtin.copy:
+                src: "{{ _hostca_tmpdir.path }}/host-cert.pub"
+                dest: "{{ host_key_path }}-cert.pub"
+                owner: root
+                group: root
+                mode: "0644"
+              register: _host_cert_file
 
-        - name: "Verify installed host SSH certificate on target host"
-          ansible.builtin.command:
-            argv:
-              - ssh-keygen
-              - -E
-              - sha256
-              - -L
-              - -f
-              - "{{ host_key_path }}-cert.pub"
-          changed_when: false
+            - name: "Verify installed host SSH certificate on target host"
+              ansible.builtin.command:
+                argv:
+                  - ssh-keygen
+                  - -E
+                  - sha256
+                  - -L
+                  - -f
+                  - "{{ host_key_path }}-cert.pub"
+              changed_when: false
 
-    - name: "Mark sshd_config HostCertificate as managed by this repo"
+        - name: "Sign composite PQC host public key on controller and install certificate"
+          when: pqc_auth_enabled | bool
+          block:
+            - name: "Stage fetched PQC host public key on controller"
+              ansible.builtin.copy:
+                content: "{{ _pqc_host_pubkey_slurp.content | b64decode | trim }}\n"
+                dest: "{{ _hostca_tmpdir.path }}/pqc-host.pub"
+                mode: "0644"
+              delegate_to: localhost
+              connection: local
+              become: false
+              changed_when: false
+
+            - name: "Independently verify fetched PQC host public key on controller"
+              ansible.builtin.command:
+                argv:
+                  - ssh-keygen
+                  - -E
+                  - sha256
+                  - -l
+                  - -f
+                  - "{{ _hostca_tmpdir.path }}/pqc-host.pub"
+              delegate_to: localhost
+              connection: local
+              become: false
+              changed_when: false
+              register: _pqc_host_pubkey_fingerprint
+
+            # Write the PQC Host CA private key from stdin, sign, and unlink in one
+            # controller-only process with trap cleanup on EXIT/INT/TERM.
+            - name: "Sign the PQC host SSH public key on the controller"
+              ansible.builtin.command:
+                argv:
+                  - /bin/sh
+                  - -eu
+                  - -c
+                  - >-
+                    umask 077;
+                    ca_key="$1/pqc_ca_key";
+                    trap 'rm -f -- "$ca_key"' EXIT INT TERM;
+                    cat > "$ca_key";
+                    chmod 0600 "$ca_key";
+                    ssh-keygen -s "$ca_key" -I "$2" -h -n "$3" -V "$4" -- "$1/pqc-host.pub";
+                    rm -f -- "$ca_key"
+                  - _
+                  - "{{ _hostca_tmpdir.path }}"
+                  - "{{ identity }}"
+                  - "{{ principals }}"
+                  - "{{ expiry }}"
+                stdin: "{{ lookup('community.general.bitwarden_secrets_manager', _effective_pqc_hostca_secret_id | trim).value | regex_replace('\\r\\n?', '\\n') | trim }}\n"
+              environment:
+                SSH_ASKPASS_REQUIRE: "never"
+              delegate_to: localhost
+              connection: local
+              become: false
+              changed_when: true
+              no_log: true
+              diff: false
+
+            - name: "Inspect signed PQC host SSH certificate on controller"
+              ansible.builtin.command:
+                argv:
+                  - ssh-keygen
+                  - -E
+                  - sha256
+                  - -L
+                  - -f
+                  - "{{ _hostca_tmpdir.path }}/pqc-host-cert.pub"
+              delegate_to: localhost
+              connection: local
+              become: false
+              changed_when: false
+              register: _signed_pqc_host_cert_inspect
+
+            - name: "Verify signed PQC host certificate binds the fetched PQC host public key"
+              ansible.builtin.assert:
+                that:
+                  - "_signed_pqc_host_cert_inspect.stdout is regex('(?m)^[ \\t]*Type:[ \\t]+\\S+[ \\t]+host certificate$')"
+                  - "(_pqc_host_pubkey_fingerprint.stdout.split()[1]) is match('^SHA256:')"
+                  - "_signed_pqc_host_cert_inspect.stdout is regex('(?m)^[ \\t]*Public key:[ \\t]+\\S+[ \\t]+' ~ (_pqc_host_pubkey_fingerprint.stdout.split()[1] | regex_escape) ~ '$')"
+                fail_msg: "Signed PQC host certificate failed verification against the fetched PQC host public key."
+
+            - name: "Install signed PQC host SSH certificate on target host"
+              ansible.builtin.copy:
+                src: "{{ _hostca_tmpdir.path }}/pqc-host-cert.pub"
+                dest: "{{ pqc_host_key_path }}-cert.pub"
+                owner: root
+                group: root
+                mode: "0644"
+              register: _pqc_host_cert_file
+
+            - name: "Verify installed PQC host SSH certificate on target host"
+              ansible.builtin.command:
+                argv:
+                  - ssh-keygen
+                  - -E
+                  - sha256
+                  - -L
+                  - -f
+                  - "{{ pqc_host_key_path }}-cert.pub"
+              changed_when: false
+
+    # When disabling PQC auth, remove restrictive PQC HostKeyAlgorithms before
+    # removing the PQC HostKey/HostCertificate block so every intermediate
+    # sshd -t validation succeeds during rollbacks.
+    - name: "Remove sshd_config PQC Auth Algorithms block when PQC auth is disabled"
+      ansible.builtin.blockinfile:
+        path: "/etc/ssh/sshd_config"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} PQC Auth Algorithms {{ env }}/{{ site }}"
+        state: absent
+        validate: "{{ sshd_binary }} -t -f %s"
+      when: not (pqc_auth_enabled | bool)
+      register: _sshd_pqc_auth_alg_removed
+
+    - name: "Install sshd_config classical HostKey and HostCertificate block"
       ansible.builtin.blockinfile:
         path: "/etc/ssh/sshd_config"
         marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} HostCertificate {{ env }}/{{ site }}"
+        state: present
+        insertbefore: BOF
         block: |
           # Purpose: tell sshd to present this signed host certificate to
           #   connecting clients, so clients that have our host CA marked
@@ -214,9 +462,68 @@
           # Configured via: ansible/setup_host_server.sh (sign_host_key tag)
           HostKey {{ host_key_path }}
           HostCertificate {{ host_key_path }}-cert.pub
-        insertbefore: BOF
         validate: "{{ sshd_binary }} -t -f %s"
-      register: _sshd_host_cert_cfg
+      when: sign_classical_host_cert | bool
+      register: _sshd_host_cert_added
+
+    - name: "Install sshd_config PQC HostKey and HostCertificate block"
+      ansible.builtin.blockinfile:
+        path: "/etc/ssh/sshd_config"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} PQC HostCertificate {{ env }}/{{ site }}"
+        state: present
+        insertbefore: BOF
+        block: |
+          # Purpose: present a composite post-quantum host key and certificate.
+          # Managed by the ssh-certs ansible role
+          # Source: https://github.com/genirohtea/ssh-certs
+          HostKey {{ pqc_host_key_path }}
+          HostCertificate {{ pqc_host_key_path }}-cert.pub
+        validate: "{{ sshd_binary }} -t -f %s"
+      when:
+        - pqc_auth_enabled | bool
+        - not (ansible_check_mode and (pqc_generate_host_key | bool) and (not (pqc_host_key_stat.stat.exists | default(false))))
+      register: _sshd_pqc_host_cert_added
+
+    - name: "Remove sshd_config classical HostKey and HostCertificate block when PQC-only"
+      ansible.builtin.blockinfile:
+        path: "/etc/ssh/sshd_config"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} HostCertificate {{ env }}/{{ site }}"
+        state: absent
+        validate: "{{ sshd_binary }} -t -f %s"
+      when:
+        - not (sign_classical_host_cert | bool)
+        - not (ansible_check_mode and (pqc_generate_host_key | bool) and (not (pqc_host_key_stat.stat.exists | default(false))))
+      register: _sshd_host_cert_removed
+
+    - name: "Remove sshd_config PQC HostKey and HostCertificate block when PQC auth is disabled"
+      ansible.builtin.blockinfile:
+        path: "/etc/ssh/sshd_config"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} PQC HostCertificate {{ env }}/{{ site }}"
+        state: absent
+        validate: "{{ sshd_binary }} -t -f %s"
+      when: not (pqc_auth_enabled | bool)
+      register: _sshd_pqc_host_cert_removed
+
+    - name: "Install sshd_config PQC HostKeyAlgorithms and PubkeyAcceptedAlgorithms block"
+      ansible.builtin.blockinfile:
+        path: "/etc/ssh/sshd_config"
+        marker: "# {mark} ANSIBLE MANAGED BLOCK: {{ service_name }} PQC Auth Algorithms {{ env }}/{{ site }}"
+        state: present
+        insertbefore: BOF
+        block: |
+          # Purpose: prefer (dual-stack) or enforce (PQC-only) composite
+          #   post-quantum host and user signature algorithms.
+          #   OpenSSH 10.6p2 places ssh-mldsa44-ed25519 last by default, so
+          #   prepending `^` is required to negotiate it ahead of Ed25519.
+          #   (CASignatureAlgorithms is managed solely by accept_user_ca.)
+          # Managed by the ssh-certs ansible role
+          # Source: https://github.com/genirohtea/ssh-certs
+          # Policy: {{ pqc_auth_policy }}
+          HostKeyAlgorithms {{ '^' if pqc_auth_policy == 'prefer' else '' }}{{ pqc_cert_algorithm }},{{ pqc_key_algorithm }}
+          PubkeyAcceptedAlgorithms {{ '^' if pqc_auth_policy == 'prefer' else '' }}{{ pqc_cert_algorithm }},{{ pqc_key_algorithm }}
+        validate: "{{ sshd_binary }} -t -f %s"
+      when: pqc_auth_enabled | bool
+      register: _sshd_pqc_auth_alg_added
 
     - name: "Initialize server PQC KEX facts"
       ansible.builtin.set_fact:
@@ -304,7 +611,13 @@
         - not ansible_check_mode
         - >-
           (_host_cert_file.changed | default(false))
-          or (_sshd_host_cert_cfg.changed | default(false))
+          or (_pqc_host_cert_file.changed | default(false))
+          or (_sshd_host_cert_added.changed | default(false))
+          or (_sshd_host_cert_removed.changed | default(false))
+          or (_sshd_pqc_host_cert_added.changed | default(false))
+          or (_sshd_pqc_host_cert_removed.changed | default(false))
+          or (_sshd_pqc_auth_alg_added.changed | default(false))
+          or (_sshd_pqc_auth_alg_removed.changed | default(false))
           or (_sshd_pqc_kex_cfg.changed | default(false))
 
     - name: "Restart the sshd daemon"
@@ -315,7 +628,13 @@
         - not ansible_check_mode
         - >-
           (_host_cert_file.changed | default(false))
-          or (_sshd_host_cert_cfg.changed | default(false))
+          or (_pqc_host_cert_file.changed | default(false))
+          or (_sshd_host_cert_added.changed | default(false))
+          or (_sshd_host_cert_removed.changed | default(false))
+          or (_sshd_pqc_host_cert_added.changed | default(false))
+          or (_sshd_pqc_host_cert_removed.changed | default(false))
+          or (_sshd_pqc_auth_alg_added.changed | default(false))
+          or (_sshd_pqc_auth_alg_removed.changed | default(false))
           or (_sshd_pqc_kex_cfg.changed | default(false))
 
   always:

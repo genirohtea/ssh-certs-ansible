@@ -5,9 +5,12 @@
   vars:
     ca_key_type: "pubopenssh"
     ca_type: "hostca"
-    user_ssh_key_filename: "{{ user }}-{{ env }}-{{ site }}"
+    user_ssh_key_filename: "{{ user }}-{{ env }}-{{ site }}{{ '-' + pqc_key_type if (pqc_auth_enabled | bool) else '' }}"
+    _has_pqc_hostca_pub: "{{ (pqc_ca_bws_secret_ids.get(ca_type + '-' + ca_key_type, '') | default('', true) | trim | length) > 0 }}"
+    _need_classical_hostca_pub: "{{ (not (pqc_auth_enabled | bool)) or (pqc_auth_policy == 'prefer') or (not (_has_pqc_hostca_pub | bool)) }}"
     _openssh_pubkey_regex: >-
-      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-mldsa(44-ed25519|65-p256|87-p384))[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+    _pqc_pubkey_regex: "^{{ pqc_key_algorithm | regex_escape }}[ \\t]+[A-Za-z0-9+/=]+([ \\t]+[^\\r\\n]*)?$"
 
   block:
     - name: "Validate Host CA trust variables"
@@ -28,21 +31,78 @@
           - pqc_kex_policy in ["prefer", "enforce", "disabled"]
           - pqc_kex_algorithms is iterable and pqc_kex_algorithms is not string
           - (pqc_kex_algorithms | reject('match', '^[A-Za-z0-9._@-]+$') | list | length) == 0
-          - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
-          - bws_secret_ids[ca_type + '-' + ca_key_type] is string
-          - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
-        fail_msg: "Missing or invalid env, site, user, domain, or hostca-pubopenssh secret ID."
+          - pqc_auth_policy in ["prefer", "enforce"]
+          - pqc_key_type is defined and pqc_key_type is string and pqc_key_type is match('^[A-Za-z0-9._-]+$')
+          - pqc_key_algorithm is defined and pqc_key_algorithm is string and pqc_key_algorithm is match('^[A-Za-z0-9._@-]+$')
+          - pqc_cert_algorithm is defined and pqc_cert_algorithm is string and pqc_cert_algorithm is match('^[A-Za-z0-9._@-]+$')
+          - >-
+            (not (_need_classical_hostca_pub | bool))
+            or (
+              bws_secret_ids[ca_type + '-' + ca_key_type] is defined
+              and bws_secret_ids[ca_type + '-' + ca_key_type] is string
+              and (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
+            )
+        fail_msg: "Missing or invalid env, site, user, domain, PQC policy/algorithms, or hostca-pubopenssh secret ID."
 
-    - name: "Retrieve Host CA public key from BWS"
+    - name: "Verify local OpenSSH supports composite PQC host certificates before editing known_hosts"
+      when: pqc_auth_enabled | bool
+      block:
+        - name: "Query local ssh supported key algorithms"
+          ansible.builtin.command:
+            argv:
+              - ssh
+              - -Q
+              - key
+          register: local_ssh_available_keys
+          check_mode: false
+          changed_when: false
+
+        - name: "Assert local OpenSSH supports configured PQC composite algorithms"
+          ansible.builtin.assert:
+            that:
+              - pqc_key_algorithm in local_ssh_available_keys.stdout_lines
+              - pqc_cert_algorithm in local_ssh_available_keys.stdout_lines
+            fail_msg: >-
+              Local OpenSSH does not support {{ pqc_key_algorithm }} / {{ pqc_cert_algorithm }}.
+              Refusing to write composite @cert-authority entries to known_hosts (breaks ssh-keygen -R/-H on OpenSSH < 10.6).
+              Upgrade local OpenSSH to >= 10.6p2 first.
+
+    - name: "Retrieve classical Host CA public key from BWS"
       ansible.builtin.set_fact:
         _host_ca_pubkey: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | trim }}"
+      when: _need_classical_hostca_pub | bool
 
-    - name: "Validate Host CA public key format"
+    - name: "Validate classical Host CA public key format"
       ansible.builtin.assert:
         that:
           - "_host_ca_pubkey is not regex('[\\r\\n]')"
-          - "_host_ca_pubkey is regex(_openssh_pubkey_regex)"
-        fail_msg: "Retrieved Host CA public key is not a valid single-line OpenSSH public key."
+          - "(_host_ca_pubkey is regex(_openssh_pubkey_regex)) or (_host_ca_pubkey is regex(_pqc_pubkey_regex))"
+        fail_msg: "Retrieved classical Host CA public key is not a valid single-line OpenSSH public key."
+      when: _need_classical_hostca_pub | bool
+
+    - name: "Retrieve PQC Host CA public key from BWS"
+      ansible.builtin.set_fact:
+        _pqc_host_ca_pubkey: "{{ lookup('community.general.bitwarden_secrets_manager', pqc_ca_bws_secret_ids[ca_type + '-' + ca_key_type]).value | trim }}"
+      when: (pqc_auth_enabled | bool) and (_has_pqc_hostca_pub | bool)
+
+    - name: "Validate PQC Host CA public key format"
+      ansible.builtin.assert:
+        that:
+          - "_pqc_host_ca_pubkey is not regex('[\\r\\n]')"
+          - "(_pqc_host_ca_pubkey is regex(_openssh_pubkey_regex)) or (_pqc_host_ca_pubkey is regex(_pqc_pubkey_regex))"
+        fail_msg: "Retrieved PQC Host CA public key is not a valid single-line OpenSSH public key."
+      when: (pqc_auth_enabled | bool) and (_has_pqc_hostca_pub | bool)
+
+    - name: "Build trusted Host CA public key list"
+      ansible.builtin.set_fact:
+        trusted_host_ca_keys: >-
+          {{
+            (
+              ([_pqc_host_ca_pubkey, _host_ca_pubkey] if pqc_auth_policy == 'prefer' else [_pqc_host_ca_pubkey])
+              if ((pqc_auth_enabled | bool) and (_has_pqc_hostca_pub | bool))
+              else [_host_ca_pubkey]
+            ) | unique
+          }}
 
     - name: "Initialize client PQC KEX facts"
       ansible.builtin.set_fact:
@@ -117,7 +177,9 @@
           # Managed by the ssh-certs ansible role
           # Source: https://github.com/genirohtea/ssh-certs
           # Configured via: ansible/setup_user_workstation.sh (accept_host_ca tag)
-          @cert-authority {{ domain }} {{ _host_ca_pubkey }}
+          {% for ca_pub in trusted_host_ca_keys %}
+          @cert-authority {{ domain }} {{ ca_pub }}
+          {% endfor %}
 
     - name: "Add host stanza to ssh config"
       ansible.builtin.blockinfile:
@@ -142,6 +204,11 @@
           {% endif %}
           {% if (pqc_kex_policy != "disabled") and (pqc_warn_weak_crypto | bool) and (ssh_supports_warn_weak_crypto | bool) %}
             WarnWeakCrypto yes
+          {% endif %}
+          {% if pqc_auth_enabled | bool %}
+            HostKeyAlgorithms {{ '^' if pqc_auth_policy == 'prefer' else '' }}{{ pqc_cert_algorithm }},{{ pqc_key_algorithm }}
+            PubkeyAcceptedAlgorithms {{ '^' if pqc_auth_policy == 'prefer' else '' }}{{ pqc_cert_algorithm }},{{ pqc_key_algorithm }}
+            CASignatureAlgorithms {{ '^' if pqc_auth_policy == 'prefer' else '' }}{{ pqc_key_algorithm }}
           {% endif %}
             AddKeysToAgent yes
             # Multiplex connections since we use ansible quite a bit

@@ -67,9 +67,9 @@ class SshCertificatesSecurityTest(unittest.TestCase):
 
     def test_ca_private_key_handling_is_controller_only_and_no_log(self) -> None:
         """Every controller task and CA private-key operation must stay on localhost."""
-        for filename, tmpvar in (
-            ("sign_host_key.yml", "_hostca_tmpdir"),
-            ("sign_user_key.yml", "_userca_tmpdir"),
+        for filename, tmpvar, expected_ca_tasks in (
+            ("sign_host_key.yml", "_hostca_tmpdir", 2),
+            ("sign_user_key.yml", "_userca_tmpdir", 1),
         ):
             with self.subTest(filename=filename):
                 content = _strip_comments(
@@ -87,20 +87,20 @@ class SshCertificatesSecurityTest(unittest.TestCase):
                 ca_tasks = [c for c in chunks if "bitwarden_secrets_manager" in c]
                 self.assertEqual(
                     len(ca_tasks),
-                    1,
-                    f"Expected 1 BWS private-key lookup task in {filename}",
+                    expected_ca_tasks,
+                    f"Expected {expected_ca_tasks} BWS private-key lookup task(s) in {filename}",
                 )
-                ca_sign = ca_tasks[0]
-                self.assertIn("ansible.builtin.command:", ca_sign)
-                self.assertIn("stdin:", ca_sign)
-                self.assertIn("delegate_to: localhost", ca_sign)
-                self.assertIn("connection: local", ca_sign)
-                self.assertIn("become: false", ca_sign)
-                self.assertIn("no_log: true", ca_sign)
-                self.assertIn("diff: false", ca_sign)
-                self.assertIn("trap 'rm -f -- \"$ca_key\"' EXIT INT TERM", ca_sign)
-                self.assertIn('SSH_ASKPASS_REQUIRE: "never"', ca_sign)
-                self.assertNotIn("register:", ca_sign)
+                for ca_sign in ca_tasks:
+                    self.assertIn("ansible.builtin.command:", ca_sign)
+                    self.assertIn("stdin:", ca_sign)
+                    self.assertIn("delegate_to: localhost", ca_sign)
+                    self.assertIn("connection: local", ca_sign)
+                    self.assertIn("become: false", ca_sign)
+                    self.assertIn("no_log: true", ca_sign)
+                    self.assertIn("diff: false", ca_sign)
+                    self.assertIn("trap 'rm -f -- \"$ca_key\"' EXIT INT TERM", ca_sign)
+                    self.assertIn('SSH_ASKPASS_REQUIRE: "never"', ca_sign)
+                    self.assertNotIn("register:", ca_sign)
 
                 # Every task referencing the controller tempdir (except the
                 # copy task that uploads only the signed *-cert.pub to target)
@@ -194,14 +194,18 @@ class SshCertificatesSecurityTest(unittest.TestCase):
             "ssh-ed25519\tAAAAC3NzaC1lZDI1NTE5AAAAIDxg6A6cc9BDPKGZhxotwaXvkEigf2a6jLwiV4PeqbyN user@host",
             "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t comment with spaces",
             "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=",
+            "ssh-mldsa44-ed25519 AAAAFHNzaC1tbGRzYTQ0LWVkMjU1MTk= pqc@host",
+            "ssh-mldsa87-p384 AAAAEHNzaC1tbGRzYTg3LXAzODQ= pqc@host",
         ]
         invalid_keys = [
             "",
             "ssh-rsa@openssh.com AAAA1234",
             "sk-ssh-ed25519 AAAA1234",
+            "ssh-mldsa44-ed25519@openssh.com AAAA1234",
             'cert-authority,principals="root" ssh-ed25519 AAAA1234',
             "ssh-ed25519 AAAA1234\nProxyCommand evil",
             "ssh-ed25519 AAAA1234\rProxyCommand evil",
+            "ssh-mldsa44-ed25519 AAAA1234\nProxyCommand evil",
         ]
         for filename in (
             "sign_host_key.yml",

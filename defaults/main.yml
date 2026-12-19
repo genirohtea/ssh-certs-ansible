@@ -50,6 +50,46 @@ pqc_kex_algorithms:
 # (client >= 10.1, server >= 10.6) and `pqc_kex_policy != "disabled"`.
 pqc_warn_weak_crypto: true
 
+# --- Phase 2: Post-Quantum Composite Authentication & Certificates ---
+# Requires OpenSSH >= 10.6p2 on servers, workstations, and CA signing hosts,
+# and `community.crypto >= 3.5.1` when `user_key_source == "generate"`.
+# Note: Bitwarden Desktop SSH Agent does not yet support composite PQC keys;
+# use `user_key_source: "generate"` or native OpenSSH >= 10.6 `ssh-agent`
+# for end-to-end PQC user authentication.
+pqc_auth_enabled: false
+
+# PQC authentication policy when `pqc_auth_enabled: true`:
+#   "prefer"  — dual-stack: prepend `^` to HostKeyAlgorithms,
+#               PubkeyAcceptedAlgorithms, and CASignatureAlgorithms so OpenSSH
+#               10.6p2 negotiates the composite PQC certificate first while
+#               keeping classical fallback for older clients.
+#   "enforce" — PQC-only: restrict algorithms and CA trust anchors strictly to
+#               the configured PQC composite algorithm (retires classical trust).
+pqc_auth_policy: "prefer"
+
+# Composite PQC key/certificate parameters (override to `mldsa87-p384` /
+# `ssh-mldsa87-p384` / `ssh-mldsa87-p384-cert` once shipped in a numbered
+# OpenSSH release).
+pqc_key_type: "mldsa44-ed25519"
+pqc_key_algorithm: "ssh-mldsa44-ed25519"
+pqc_cert_algorithm: "ssh-mldsa44-ed25519-cert"
+pqc_host_key_path: "/etc/ssh/ssh_host_mldsa44_ed25519_key"
+
+# Generate `pqc_host_key_path` automatically via `ssh-keygen -t {{ pqc_key_type }}`
+# on servers when missing and `pqc_auth_enabled: true`.
+pqc_generate_host_key: true
+
+# In `pqc_auth_policy: "prefer"` mode, keep signing and serving the classical
+# `host_key_path` alongside `pqc_host_key_path` for zero-lockout dual-stack migration.
+pqc_dual_stack_host_cert: true
+
+# Optional BWS secret IDs for a parallel PQC CA (same 4 keys as `bws_secret_ids`:
+# hostca-priopenssh, hostca-pubopenssh, userca-priopenssh, userca-pubopenssh).
+# When populated with `pqc_auth_enabled: true` and `pqc_auth_policy: "prefer"`,
+# both classical and PQC CAs are installed side-by-side. When empty, falls back
+# to `bws_secret_ids` (single PQC CA deployment).
+pqc_ca_bws_secret_ids: {}
+
 # BWS secret IDs for the SSH CA keys, keyed by "{{ ca_type }}-{{ ca_key_type }}".
 # These default values point at the original genirohtea/ssh-certs deployment.
 # Override this in your consuming playbook with the IDs from your own BWS
