@@ -7,8 +7,18 @@
     ca_type: "userca"
     ca_public_key_path: "/etc/ssh/kvk-{{ service_name }}-{{ env }}-{{ site }}-{{ ca_type }}-{{ ca_key_type }}.pub"
     _openssh_pubkey_regex: >-
-      ^((sk-)?ssh-ed25519|ssh-rsa|(sk-)?ecdsa-sha2-nistp(256|384|521))(@openssh\.com)? [A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
   block:
+    - name: "Validate User CA lookup variables"
+      ansible.builtin.assert:
+        that:
+          - env is defined and env is string and (env | trim | length) > 0
+          - site is defined and site is string and (site | trim | length) > 0
+          - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
+          - bws_secret_ids[ca_type + '-' + ca_key_type] is string
+          - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
+        fail_msg: "Missing or invalid env, site, or userca-pubopenssh secret ID."
+
     - name: "Retrieve User CA public key from BWS"
       ansible.builtin.set_fact:
         _user_ca_pubkey: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | trim }}"
@@ -16,7 +26,7 @@
     - name: "Validate User CA public key format"
       ansible.builtin.assert:
         that:
-          - "'\n' not in _user_ca_pubkey"
+          - "_user_ca_pubkey is not regex('[\\r\\n]')"
           - "_user_ca_pubkey is regex(_openssh_pubkey_regex)"
         fail_msg: "Retrieved User CA public key is not a valid single-line OpenSSH public key."
 
@@ -27,6 +37,7 @@
         owner: root
         group: root
         mode: "0600"
+      register: _user_ca_file
 
     - name: "Mark sshd_config TrustedUserCAKeys as managed by this repo"
       ansible.builtin.blockinfile:
@@ -41,16 +52,23 @@
           # Configured via: ansible/setup_host_server.sh (accept_user_ca tag)
           TrustedUserCAKeys {{ ca_public_key_path }}
         insertafter: "HostCertificate"
-        validate: "sshd -t -f %s"
+        validate: "{{ sshd_binary }} -t -f %s"
+      register: _sshd_trusted_ca_cfg
 
     - name: "Validate sshd configuration before restart"
       ansible.builtin.command:
         argv:
-          - sshd
+          - "{{ sshd_binary }}"
           - -t
       changed_when: false
+      when:
+        - not ansible_check_mode
+        - (_user_ca_file.changed | default(false)) or (_sshd_trusted_ca_cfg.changed | default(false))
 
     - name: "Restart the sshd daemon"
       ansible.builtin.service:
         name: sshd
         state: restarted
+      when:
+        - not ansible_check_mode
+        - (_user_ca_file.changed | default(false)) or (_sshd_trusted_ca_cfg.changed | default(false))

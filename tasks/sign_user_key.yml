@@ -9,28 +9,43 @@
     # Comment on the agent-loaded key, e.g. set when adding via Bitwarden.
     # Format is two whitespace-separated tokens: "ssh-certs <filename>".
     agent_key_comment: "ssh-certs {{ user_ssh_key_filename }}"
-    _user_cert_identity: "{{ identity | default(user) }}"
+    _user_cert_identity: "{{ identity | default(user, true) }}"
     _openssh_pubkey_regex: >-
-      ^((sk-)?ssh-ed25519|ssh-rsa|(sk-)?ecdsa-sha2-nistp(256|384|521))(@openssh\.com)? [A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
   block:
     - name: "Validate required user certificate signing variables"
       ansible.builtin.assert:
         that:
           - user_key_source in ["generate", "agent"]
-          - (_user_cert_identity | string | trim | length) > 0
-          - "'\n' not in (_user_cert_identity | string)"
-          - "'\r' not in (_user_cert_identity | string)"
+          - user is defined
+          - user is string
+          - (user | trim | length) > 0
+          - user == (user | trim)
+          - user is not regex('[\r\n]')
+          - _user_cert_identity is string
+          - (_user_cert_identity | trim | length) > 0
+          - _user_cert_identity == (_user_cert_identity | trim)
+          - _user_cert_identity is not regex('[\r\n]')
           - principals is defined
-          - (principals | string | trim | length) > 0
-          - "'\n' not in (principals | string)"
-          - "'\r' not in (principals | string)"
+          - principals is string
+          - (principals | trim | length) > 0
+          - principals == (principals | trim)
+          - principals is not regex('[\r\n]')
           - expiry is defined
-          - (expiry | string | trim | length) > 0
-          - "'\n' not in (expiry | string)"
-          - "'\r' not in (expiry | string)"
+          - expiry is string
+          - (expiry | trim | length) > 0
+          - expiry == (expiry | trim)
+          - expiry is not regex('[\r\n]')
           - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
-          - (bws_secret_ids[ca_type + '-' + ca_key_type] | string | trim | length) > 0
+          - bws_secret_ids[ca_type + '-' + ca_key_type] is string
+          - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
         fail_msg: "Missing or invalid user_key_source, user/identity, principals, expiry, or userca-priopenssh secret ID."
+
+    - name: "Ensure target ~/.ssh directory exists"
+      ansible.builtin.file:
+        path: "~/.ssh"
+        state: directory
+        mode: "0700"
 
     # Flow A: generate a local Ed25519 keypair if one does not already exist.
     - name: "Generate an Ed25519 OpenSSH keypair"
@@ -58,11 +73,14 @@
                 exit 1
               fi
               # ssh-add -L lines are: "<type> <base64-blob> <comment...>".
-              # Strip the first two fields to isolate the comment, then match
-              # the whole comment exactly against AGENT_KEY_COMMENT (which may
-              # contain spaces, e.g. "ssh-certs <filename>").
-              matches=$(printf '%s\n' "$listing" | awk -v c="$AGENT_KEY_COMMENT" '
-                { line = $0; $1=""; $2=""; sub(/^ +/, ""); if ($0 == c) print line }
+              # Strip the first two fields without collapsing internal spaces,
+              # then match the exact comment against ENVIRON["AGENT_KEY_COMMENT"].
+              matches=$(printf '%s\n' "$listing" | awk '
+                {
+                  line = $0
+                  sub(/^[^ \t]+[ \t]+[^ \t]+[ \t]*/, "")
+                  if ($0 == ENVIRON["AGENT_KEY_COMMENT"]) print line
+                }
               ')
               count=$(printf '%s' "$matches" | grep -c . || true)
               if [ "$count" -ne 1 ]; then
@@ -70,148 +88,158 @@
                 exit 1
               fi
               printf '%s\n' "$matches"
+          args:
+            executable: /bin/bash
           environment:
             AGENT_KEY_COMMENT: "{{ agent_key_comment }}"
           register: _agent_pubkey
+          check_mode: false
           changed_when: false
 
     - name: "Fetch generated user public key from target"
       ansible.builtin.slurp:
         src: "~/.ssh/{{ user_ssh_key_filename }}.pub"
       register: _generated_user_pubkey_slurp
-      when: user_key_source == "generate"
+      when:
+        - user_key_source == "generate"
+        - not (ansible_check_mode and (user_key.changed | default(false)))
 
     - name: "Select user public key text for controller signing"
       ansible.builtin.set_fact:
         _user_pubkey_text: >-
           {{ (_agent_pubkey.stdout if user_key_source == 'agent' else (_generated_user_pubkey_slurp.content | b64decode)) | trim }}
+      when: not (user_key_source == "generate" and ansible_check_mode and (user_key.changed | default(false)))
 
     - name: "Validate user SSH public key format"
       ansible.builtin.assert:
         that:
-          - "'\n' not in _user_pubkey_text"
-          - "'\r' not in _user_pubkey_text"
+          - "_user_pubkey_text is not regex('[\\r\\n]')"
           - "_user_pubkey_text is regex(_openssh_pubkey_regex)"
         fail_msg: "User SSH public key is not a valid single-line OpenSSH public key."
+      when: _user_pubkey_text is defined
 
-    - name: "Create controller-only temporary directory for user key signing"
-      ansible.builtin.tempfile:
-        state: directory
-        prefix: ssh_certs_userca_
-      delegate_to: localhost
-      become: false
-      changed_when: false
-      register: _userca_tmpdir
+    # Skip CA private-key retrieval and signing during --check so check mode
+    # never touches BWS private keys or crashes on skipped controller tempfiles.
+    - name: "Sign user public key on controller and install certificate"
+      when: not ansible_check_mode
+      block:
+        - name: "Create controller-only temporary directory for user key signing"
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: ssh_certs_userca_
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
+          register: _userca_tmpdir
 
-    - name: "Restrict controller signing directory permissions"
-      ansible.builtin.file:
-        path: "{{ _userca_tmpdir.path }}"
-        state: directory
-        mode: "0700"
-      delegate_to: localhost
-      become: false
-      changed_when: false
+        - name: "Restrict controller signing directory permissions"
+          ansible.builtin.file:
+            path: "{{ _userca_tmpdir.path }}"
+            state: directory
+            mode: "0700"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
 
-    - name: "Stage user public key on controller"
-      ansible.builtin.copy:
-        content: "{{ _user_pubkey_text }}\n"
-        dest: "{{ _userca_tmpdir.path }}/user.pub"
-        mode: "0644"
-      delegate_to: localhost
-      become: false
-      changed_when: false
+        - name: "Stage user public key on controller"
+          ansible.builtin.copy:
+            content: "{{ _user_pubkey_text }}\n"
+            dest: "{{ _userca_tmpdir.path }}/user.pub"
+            mode: "0644"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
 
-    - name: "Independently verify user public key on controller"
-      ansible.builtin.command:
-        argv:
-          - ssh-keygen
-          - -l
-          - -f
-          - "{{ _userca_tmpdir.path }}/user.pub"
-      delegate_to: localhost
-      become: false
-      changed_when: false
-      register: _user_pubkey_fingerprint
+        - name: "Independently verify user public key on controller"
+          ansible.builtin.command:
+            argv:
+              - ssh-keygen
+              - -E
+              - sha256
+              - -l
+              - -f
+              - "{{ _userca_tmpdir.path }}/user.pub"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
+          register: _user_pubkey_fingerprint
 
-    # The User CA private key is written directly from the BWS lookup on the
-    # control node with no_log: true. It is never stored in host facts and
-    # never copied to a remote target host.
-    - name: "Write User CA private key to controller-only temp file"
-      ansible.builtin.copy:
-        content: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | regex_replace('\\r\\n', '\\n') | trim }}\n"
-        dest: "{{ _userca_tmpdir.path }}/ca_key"
-        mode: "0600"
-      delegate_to: localhost
-      become: false
-      changed_when: false
-      no_log: true
+        # Write the User CA private key from stdin, sign, and unlink in one
+        # controller-only process with trap cleanup on EXIT/INT/TERM. The key
+        # never touches a remote target, host facts, or Ansible copy tempfiles.
+        - name: "Sign the user SSH public key on the controller"
+          ansible.builtin.command:
+            argv:
+              - /bin/sh
+              - -eu
+              - -c
+              - >-
+                umask 077;
+                ca_key="$1/ca_key";
+                trap 'rm -f -- "$ca_key"' EXIT INT TERM;
+                cat > "$ca_key";
+                chmod 0600 "$ca_key";
+                ssh-keygen -s "$ca_key" -I "$2" -n "$3" -V "$4" -- "$1/user.pub";
+                rm -f -- "$ca_key"
+              - _
+              - "{{ _userca_tmpdir.path }}"
+              - "{{ _user_cert_identity }}"
+              - "{{ principals }}"
+              - "{{ expiry }}"
+            stdin: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | regex_replace('\\r\\n?', '\\n') | trim }}\n"
+          environment:
+            SSH_ASKPASS_REQUIRE: "never"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: true
+          no_log: true
+          diff: false
 
-    - name: "Sign the user SSH public key on the controller"
-      ansible.builtin.command:
-        argv:
-          - ssh-keygen
-          - -s
-          - "{{ _userca_tmpdir.path }}/ca_key"
-          - -I
-          - "{{ _user_cert_identity }}"
-          - -n
-          - "{{ principals }}"
-          - -V
-          - "{{ expiry }}"
-          - "{{ _userca_tmpdir.path }}/user.pub"
-      delegate_to: localhost
-      become: false
-      changed_when: true
+        - name: "Inspect signed user SSH certificate on controller"
+          ansible.builtin.command:
+            argv:
+              - ssh-keygen
+              - -E
+              - sha256
+              - -L
+              - -f
+              - "{{ _userca_tmpdir.path }}/user-cert.pub"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
+          register: _signed_user_cert_inspect
 
-    - name: "Delete User CA private key immediately after signing"
-      ansible.builtin.file:
-        path: "{{ _userca_tmpdir.path }}/ca_key"
-        state: absent
-      delegate_to: localhost
-      become: false
-      changed_when: false
+        - name: "Verify signed user certificate binds the user public key"
+          ansible.builtin.assert:
+            that:
+              - "_signed_user_cert_inspect.stdout is regex('(?m)^[ \\t]*Type:[ \\t]+\\S+[ \\t]+user certificate$')"
+              - "(_user_pubkey_fingerprint.stdout.split()[1]) is match('^SHA256:')"
+              - "_signed_user_cert_inspect.stdout is regex('(?m)^[ \\t]*Public key:[ \\t]+\\S+[ \\t]+' ~ (_user_pubkey_fingerprint.stdout.split()[1] | regex_escape) ~ '$')"
+            fail_msg: "Signed user certificate failed verification against the user public key."
 
-    - name: "Inspect signed user SSH certificate on controller"
-      ansible.builtin.command:
-        argv:
-          - ssh-keygen
-          - -L
-          - -f
-          - "{{ _userca_tmpdir.path }}/user-cert.pub"
-      delegate_to: localhost
-      become: false
-      changed_when: false
-      register: _signed_user_cert_inspect
+        - name: "Install signed user SSH certificate"
+          ansible.builtin.copy:
+            src: "{{ _userca_tmpdir.path }}/user-cert.pub"
+            dest: "~/.ssh/{{ user_ssh_key_filename }}-cert.pub"
+            mode: "0644"
+          register: _installed_user_cert
 
-    - name: "Verify signed user certificate binds the user public key"
-      ansible.builtin.assert:
-        that:
-          - "'user certificate' in _signed_user_cert_inspect.stdout"
-          - "(_user_pubkey_fingerprint.stdout.split()[1]) is match('^SHA256:')"
-          - "(_user_pubkey_fingerprint.stdout.split()[1]) in _signed_user_cert_inspect.stdout"
-        fail_msg: "Signed user certificate failed verification against the user public key."
-
-    - name: "Ensure target ~/.ssh directory exists"
-      ansible.builtin.file:
-        path: "~/.ssh"
-        state: directory
-        mode: "0700"
-
-    - name: "Install signed user SSH certificate"
-      ansible.builtin.copy:
-        src: "{{ _userca_tmpdir.path }}/user-cert.pub"
-        dest: "~/.ssh/{{ user_ssh_key_filename }}-cert.pub"
-        mode: "0644"
-      register: _installed_user_cert
-
-    - name: "Verify installed user SSH certificate"
-      ansible.builtin.command:
-        argv:
-          - ssh-keygen
-          - -L
-          - -f
-          - "{{ _installed_user_cert.dest }}"
-      changed_when: false
+        - name: "Verify installed user SSH certificate"
+          ansible.builtin.command:
+            argv:
+              - ssh-keygen
+              - -E
+              - sha256
+              - -L
+              - -f
+              - "{{ _installed_user_cert.dest }}"
+          changed_when: false
 
   always:
     # Always delete the controller-only signing directory, even if any task failed.
@@ -220,6 +248,7 @@
         path: "{{ _userca_tmpdir.path }}"
         state: absent
       delegate_to: localhost
+      connection: local
       become: false
       changed_when: false
       when: _userca_tmpdir is defined and _userca_tmpdir.path is defined

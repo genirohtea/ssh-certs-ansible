@@ -8,25 +8,29 @@
     # Default Ed25519 host key path on standard Linux installs of OpenSSH
     host_key_path: "/etc/ssh/ssh_host_ed25519_key"
     _openssh_pubkey_regex: >-
-      ^((sk-)?ssh-ed25519|ssh-rsa|(sk-)?ecdsa-sha2-nistp(256|384|521))(@openssh\.com)? [A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
+      ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[ \t]+[A-Za-z0-9+/=]+([ \t]+[^\r\n]*)?$
   block:
     - name: "Validate required host certificate signing variables"
       ansible.builtin.assert:
         that:
           - identity is defined
-          - (identity | string | trim | length) > 0
-          - "'\n' not in (identity | string)"
-          - "'\r' not in (identity | string)"
+          - identity is string
+          - (identity | trim | length) > 0
+          - identity == (identity | trim)
+          - identity is not regex('[\r\n]')
           - principals is defined
-          - (principals | string | trim | length) > 0
-          - "'\n' not in (principals | string)"
-          - "'\r' not in (principals | string)"
+          - principals is string
+          - (principals | trim | length) > 0
+          - principals == (principals | trim)
+          - principals is not regex('[\r\n]')
           - expiry is defined
-          - (expiry | string | trim | length) > 0
-          - "'\n' not in (expiry | string)"
-          - "'\r' not in (expiry | string)"
+          - expiry is string
+          - (expiry | trim | length) > 0
+          - expiry == (expiry | trim)
+          - expiry is not regex('[\r\n]')
           - bws_secret_ids[ca_type + '-' + ca_key_type] is defined
-          - (bws_secret_ids[ca_type + '-' + ca_key_type] | string | trim | length) > 0
+          - bws_secret_ids[ca_type + '-' + ca_key_type] is string
+          - (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
         fail_msg: "Missing or invalid identity, principals, expiry, or hostca-priopenssh secret ID."
 
     - name: "Check that host has pregenerated SSH private key"
@@ -56,125 +60,134 @@
     - name: "Validate fetched host SSH public key format"
       ansible.builtin.assert:
         that:
-          - "'\n' not in (_host_pubkey_slurp.content | b64decode | trim)"
-          - "'\r' not in (_host_pubkey_slurp.content | b64decode | trim)"
+          - "(_host_pubkey_slurp.content | b64decode | trim) is not regex('[\\r\\n]')"
           - "(_host_pubkey_slurp.content | b64decode | trim) is regex(_openssh_pubkey_regex)"
         fail_msg: "Fetched {{ host_key_path }}.pub is not a valid single-line OpenSSH public key."
 
-    - name: "Create controller-only temporary directory for host key signing"
-      ansible.builtin.tempfile:
-        state: directory
-        prefix: ssh_certs_hostca_
-      delegate_to: localhost
-      become: false
-      changed_when: false
-      register: _hostca_tmpdir
+    # Skip CA private-key retrieval and signing during --check so check mode
+    # never touches BWS private keys or crashes on skipped controller tempfiles.
+    - name: "Sign host public key on controller and install certificate"
+      when: not ansible_check_mode
+      block:
+        - name: "Create controller-only temporary directory for host key signing"
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: ssh_certs_hostca_
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
+          register: _hostca_tmpdir
 
-    - name: "Restrict controller signing directory permissions"
-      ansible.builtin.file:
-        path: "{{ _hostca_tmpdir.path }}"
-        state: directory
-        mode: "0700"
-      delegate_to: localhost
-      become: false
-      changed_when: false
+        - name: "Restrict controller signing directory permissions"
+          ansible.builtin.file:
+            path: "{{ _hostca_tmpdir.path }}"
+            state: directory
+            mode: "0700"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
 
-    - name: "Stage fetched host public key on controller"
-      ansible.builtin.copy:
-        content: "{{ _host_pubkey_slurp.content | b64decode | trim }}\n"
-        dest: "{{ _hostca_tmpdir.path }}/host.pub"
-        mode: "0644"
-      delegate_to: localhost
-      become: false
-      changed_when: false
+        - name: "Stage fetched host public key on controller"
+          ansible.builtin.copy:
+            content: "{{ _host_pubkey_slurp.content | b64decode | trim }}\n"
+            dest: "{{ _hostca_tmpdir.path }}/host.pub"
+            mode: "0644"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
 
-    - name: "Independently verify fetched host public key on controller"
-      ansible.builtin.command:
-        argv:
-          - ssh-keygen
-          - -l
-          - -f
-          - "{{ _hostca_tmpdir.path }}/host.pub"
-      delegate_to: localhost
-      become: false
-      changed_when: false
-      register: _host_pubkey_fingerprint
+        - name: "Independently verify fetched host public key on controller"
+          ansible.builtin.command:
+            argv:
+              - ssh-keygen
+              - -E
+              - sha256
+              - -l
+              - -f
+              - "{{ _hostca_tmpdir.path }}/host.pub"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
+          register: _host_pubkey_fingerprint
 
-    # The Host CA private key is written directly from the BWS lookup on the
-    # control node with no_log: true. It is never stored in host facts and
-    # never copied to the target host.
-    - name: "Write Host CA private key to controller-only temp file"
-      ansible.builtin.copy:
-        content: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | regex_replace('\\r\\n', '\\n') | trim }}\n"
-        dest: "{{ _hostca_tmpdir.path }}/ca_key"
-        mode: "0600"
-      delegate_to: localhost
-      become: false
-      changed_when: false
-      no_log: true
+        # Write the Host CA private key from stdin, sign, and unlink in one
+        # controller-only process with trap cleanup on EXIT/INT/TERM. The key
+        # never touches the target host, host facts, or Ansible copy tempfiles.
+        - name: "Sign the host SSH public key on the controller"
+          ansible.builtin.command:
+            argv:
+              - /bin/sh
+              - -eu
+              - -c
+              - >-
+                umask 077;
+                ca_key="$1/ca_key";
+                trap 'rm -f -- "$ca_key"' EXIT INT TERM;
+                cat > "$ca_key";
+                chmod 0600 "$ca_key";
+                ssh-keygen -s "$ca_key" -I "$2" -h -n "$3" -V "$4" -- "$1/host.pub";
+                rm -f -- "$ca_key"
+              - _
+              - "{{ _hostca_tmpdir.path }}"
+              - "{{ identity }}"
+              - "{{ principals }}"
+              - "{{ expiry }}"
+            stdin: "{{ lookup('community.general.bitwarden_secrets_manager', bws_secret_ids[ca_type + '-' + ca_key_type]).value | regex_replace('\\r\\n?', '\\n') | trim }}\n"
+          environment:
+            SSH_ASKPASS_REQUIRE: "never"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: true
+          no_log: true
+          diff: false
 
-    - name: "Sign the host SSH public key on the controller"
-      ansible.builtin.command:
-        argv:
-          - ssh-keygen
-          - -s
-          - "{{ _hostca_tmpdir.path }}/ca_key"
-          - -I
-          - "{{ identity }}"
-          - -h
-          - -n
-          - "{{ principals }}"
-          - -V
-          - "{{ expiry }}"
-          - "{{ _hostca_tmpdir.path }}/host.pub"
-      delegate_to: localhost
-      become: false
-      changed_when: true
+        - name: "Inspect signed host SSH certificate on controller"
+          ansible.builtin.command:
+            argv:
+              - ssh-keygen
+              - -E
+              - sha256
+              - -L
+              - -f
+              - "{{ _hostca_tmpdir.path }}/host-cert.pub"
+          delegate_to: localhost
+          connection: local
+          become: false
+          changed_when: false
+          register: _signed_host_cert_inspect
 
-    - name: "Delete Host CA private key immediately after signing"
-      ansible.builtin.file:
-        path: "{{ _hostca_tmpdir.path }}/ca_key"
-        state: absent
-      delegate_to: localhost
-      become: false
-      changed_when: false
+        - name: "Verify signed host certificate binds the fetched host public key"
+          ansible.builtin.assert:
+            that:
+              - "_signed_host_cert_inspect.stdout is regex('(?m)^[ \\t]*Type:[ \\t]+\\S+[ \\t]+host certificate$')"
+              - "(_host_pubkey_fingerprint.stdout.split()[1]) is match('^SHA256:')"
+              - "_signed_host_cert_inspect.stdout is regex('(?m)^[ \\t]*Public key:[ \\t]+\\S+[ \\t]+' ~ (_host_pubkey_fingerprint.stdout.split()[1] | regex_escape) ~ '$')"
+            fail_msg: "Signed host certificate failed verification against the fetched host public key."
 
-    - name: "Inspect signed host SSH certificate on controller"
-      ansible.builtin.command:
-        argv:
-          - ssh-keygen
-          - -L
-          - -f
-          - "{{ _hostca_tmpdir.path }}/host-cert.pub"
-      delegate_to: localhost
-      become: false
-      changed_when: false
-      register: _signed_host_cert_inspect
+        - name: "Install signed host SSH certificate on target host"
+          ansible.builtin.copy:
+            src: "{{ _hostca_tmpdir.path }}/host-cert.pub"
+            dest: "{{ host_key_path }}-cert.pub"
+            owner: root
+            group: root
+            mode: "0644"
+          register: _host_cert_file
 
-    - name: "Verify signed host certificate binds the fetched host public key"
-      ansible.builtin.assert:
-        that:
-          - "'host certificate' in _signed_host_cert_inspect.stdout"
-          - "(_host_pubkey_fingerprint.stdout.split()[1]) is match('^SHA256:')"
-          - "(_host_pubkey_fingerprint.stdout.split()[1]) in _signed_host_cert_inspect.stdout"
-        fail_msg: "Signed host certificate failed verification against the fetched host public key."
-
-    - name: "Install signed host SSH certificate on target host"
-      ansible.builtin.copy:
-        src: "{{ _hostca_tmpdir.path }}/host-cert.pub"
-        dest: "{{ host_key_path }}-cert.pub"
-        owner: root
-        group: root
-        mode: "0644"
-
-    - name: "Verify installed host SSH certificate on target host"
-      ansible.builtin.command:
-        argv:
-          - ssh-keygen
-          - -L
-          - -f
-          - "{{ host_key_path }}-cert.pub"
-      changed_when: false
+        - name: "Verify installed host SSH certificate on target host"
+          ansible.builtin.command:
+            argv:
+              - ssh-keygen
+              - -E
+              - sha256
+              - -L
+              - -f
+              - "{{ host_key_path }}-cert.pub"
+          changed_when: false
 
     - name: "Mark sshd_config HostCertificate as managed by this repo"
       ansible.builtin.blockinfile:
@@ -189,19 +202,26 @@
           # Configured via: ansible/setup_host_server.sh (sign_host_key tag)
           HostCertificate {{ host_key_path }}-cert.pub
         insertafter: "HostKey"
-        validate: "sshd -t -f %s"
+        validate: "{{ sshd_binary }} -t -f %s"
+      register: _sshd_host_cert_cfg
 
     - name: "Validate sshd configuration and host certificate before restart"
       ansible.builtin.command:
         argv:
-          - sshd
+          - "{{ sshd_binary }}"
           - -t
       changed_when: false
+      when:
+        - not ansible_check_mode
+        - (_host_cert_file.changed | default(false)) or (_sshd_host_cert_cfg.changed | default(false))
 
     - name: "Restart the sshd daemon"
       ansible.builtin.service:
         name: sshd
         state: restarted
+      when:
+        - not ansible_check_mode
+        - (_host_cert_file.changed | default(false)) or (_sshd_host_cert_cfg.changed | default(false))
 
   always:
     # Always delete the controller-only signing directory, even if any task failed.
@@ -210,6 +230,7 @@
         path: "{{ _hostca_tmpdir.path }}"
         state: absent
       delegate_to: localhost
+      connection: local
       become: false
       changed_when: false
       when: _hostca_tmpdir is defined and _hostca_tmpdir.path is defined

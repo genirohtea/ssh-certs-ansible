@@ -5,6 +5,9 @@
 # Override per-deployment if you run multiple ssh-certs deployments.
 service_name: "sshcerts"
 
+# Path to the sshd binary on target servers (non-root Debian PATH omits /usr/sbin).
+sshd_binary: "/usr/sbin/sshd"
+
 # Which sub-tasks to run. Consumers enable the ones they need via role vars.
 sign_host_key: false
 sign_user_key: false

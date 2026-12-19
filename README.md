@@ -36,22 +36,23 @@ The Terraform configuration in this repo (`terraform/deployments/`) creates the 
 
 ### Required vars (no defaults — must be set by the consumer)
 
-| Variable     | Used by                           | Example                   |
-| ------------ | --------------------------------- | ------------------------- |
-| `env`        | all sub-tasks                     | `prod`                    |
-| `site`       | all sub-tasks                     | `homelab`                 |
-| `user`       | `sign_user_key`, `accept_host_ca` | `alice`                   |
-| `domain`     | `accept_host_ca`                  | `*.example.com`           |
-| `identity`   | `sign_host_key`, `sign_user_key`  | `curie`                   |
-| `principals` | `sign_host_key`, `sign_user_key`  | `curie,curie.example.com` |
-| `expiry`     | `sign_host_key`, `sign_user_key`  | `+395d`                   |
+| Variable     | Used by                                                            | Example                   |
+| ------------ | ------------------------------------------------------------------ | ------------------------- |
+| `env`        | all sub-tasks                                                      | `prod`                    |
+| `site`       | all sub-tasks                                                      | `homelab`                 |
+| `user`       | `sign_user_key`, `accept_host_ca`                                  | `alice`                   |
+| `domain`     | `accept_host_ca`                                                   | `*.example.com`           |
+| `identity`   | `sign_host_key` (optional for `sign_user_key`, defaults to `user`) | `curie`                   |
+| `principals` | `sign_host_key`, `sign_user_key`                                   | `curie,curie.example.com` |
+| `expiry`     | `sign_host_key`, `sign_user_key`                                   | `+395d`                   |
 
 ### Optional vars (have defaults — override as needed)
 
-| Variable         | Default        | Notes                                     |
-| ---------------- | -------------- | ----------------------------------------- |
-| `service_name`   | `sshcerts`     | Namespacing prefix for vaults and markers |
-| `bws_secret_ids` | (placeholders) | Replace with your own BWS secret UUIDs    |
+| Variable         | Default          | Notes                                                   |
+| ---------------- | ---------------- | ------------------------------------------------------- |
+| `service_name`   | `sshcerts`       | Namespacing prefix for vaults and markers               |
+| `sshd_binary`    | `/usr/sbin/sshd` | Path to `sshd` used for `-t` validation on target hosts |
+| `bws_secret_ids` | (placeholders)   | Replace with your own BWS secret UUIDs                  |
 
 ## Dependencies
 
