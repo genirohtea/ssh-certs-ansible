@@ -1,22 +1,26 @@
 """Security and structural tests for the ssh_certificates Ansible role.
 
-Uses only the Python standard library so `pytest tests/` and `ty check` run
-without extra dependencies.
+Runs with only the Python standard library so CI's `pytest tests/` and
+`ty check` need no extra dependencies; automatically uses real Jinja2
+(`trim_blocks=True`) and `ansible-playbook` when installed.
 """
 
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROLE_ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = ROLE_ROOT / "tasks"
@@ -598,12 +602,53 @@ def _find_matching_end_tag(
     raise AssertionError(f"Unclosed Jinja block: missing {{% {close_kw} %}}")
 
 
+def _load_jinja2_optional() -> Any | None:
+    """Import Jinja2 when installed; returns None in CI's stdlib-only pytest job."""
+    try:
+        return importlib.import_module("jinja2")
+    except ModuleNotFoundError:
+        return None
+
+
+def _render_with_jinja2(
+    template: str,
+    context: Mapping[str, Any],
+    jinja2_mod: Any,
+) -> str:
+    """Render an extracted Ansible template string with real Jinja2 (`trim_blocks=True`)."""
+    env = jinja2_mod.Environment(
+        trim_blocks=True,
+        keep_trailing_newline=True,
+        undefined=jinja2_mod.StrictUndefined,
+    )
+    # Ansible registers `bool` (`ansible.plugins.filter.core.to_bool`), which is
+    # not a built-in stock Jinja2 filter.
+    env.filters["bool"] = _jinja_to_bool
+    return str(env.from_string(template).render(context))
+
+
+def _render_with_stdlib(
+    template: str,
+    context: Mapping[str, Any],
+) -> str:
+    """Render the extracted `block: |` template using the stdlib AST fallback."""
+    rendered_lines, _ = _render_jinja_lines(template.splitlines(), 0, context)
+    return "\n".join(rendered_lines) + "\n"
+
+
 def _render_extracted_ssh_config_template(
     template: str,
     context: Mapping[str, Any],
 ) -> str:
-    rendered_lines, _ = _render_jinja_lines(template.splitlines(), 0, context)
-    return "\n".join(rendered_lines) + "\n"
+    """Render the extracted `block: |` template with real Jinja2 when importable.
+
+    Falls back to the stdlib AST renderer in CI's template-managed `test-pytest`
+    job, where `jinja2` is absent.
+    """
+    jinja2_mod = _load_jinja2_optional()
+    if jinja2_mod is not None:
+        return _render_with_jinja2(template, context, jinja2_mod)
+    return _render_with_stdlib(template, context)
 
 
 def _find_working_ansible_playbook() -> str | None:
@@ -1032,6 +1077,125 @@ class SshConfigHostOverridesTest(unittest.TestCase):
                 "nas-prod-0.internal.klaus.geniroh.com",
             )
             self.assertEqual(wrong_resolved["user"], ["root"])
+
+    def test_jinja2_and_stdlib_renderers_have_exact_parity(self) -> None:
+        """Verify real Jinja2 (`trim_blocks=True`) matches the stdlib fallback byte-for-byte."""
+        jinja2_mod = _load_jinja2_optional()
+        if jinja2_mod is None:
+            self.skipTest("jinja2 not installed")
+
+        raw_task_file = (TASKS_DIR / "accept_host_ca.yml").read_text(encoding="utf-8")
+        template = _extract_ssh_config_block_template(raw_task_file)
+
+        base_context: dict[str, Any] = {
+            "domain": "*klaus.geniroh.com",
+            "ssh_config_default_user": "root",
+            "user_ssh_key_filename": "geniroh-prod-klaus",
+            "user_key_source": "generate",
+            "pqc_kex_policy": "prefer",
+            "ssh_supported_pqc_kex": [
+                "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512@openssh.com",
+            ],
+            "pqc_warn_weak_crypto": False,
+            "ssh_supports_warn_weak_crypto": False,
+            "pqc_auth_enabled": False,
+            "pqc_auth_policy": "prefer",
+            "pqc_cert_algorithm": "ssh-mldsa44-ed25519-cert",
+            "pqc_key_algorithm": "ssh-mldsa44-ed25519",
+            "ssh_config_host_overrides": [
+                {
+                    "hosts": [
+                        "nas-prod-0.internal.klaus.geniroh.com",
+                        "frigate.internal.klaus.geniroh.com",
+                    ],
+                    "user": "geniroh",
+                },
+                {
+                    "hosts": [
+                        "*.internal.klaus.geniroh.com",
+                        "!watt.internal.klaus.geniroh.com",
+                    ],
+                    "user": "ops",
+                },
+            ],
+        }
+
+        cases: list[tuple[str, dict[str, Any]]] = [
+            ("default-prefer-with-overrides", base_context),
+            (
+                "empty-overrides-agent-kex-disabled",
+                {
+                    **base_context,
+                    "ssh_config_host_overrides": [],
+                    "user_key_source": "agent",
+                    "pqc_kex_policy": "disabled",
+                },
+            ),
+            (
+                "pqc-enforce-warn-weak-crypto-and-auth",
+                {
+                    **base_context,
+                    "pqc_kex_policy": "enforce",
+                    "pqc_warn_weak_crypto": True,
+                    "ssh_supports_warn_weak_crypto": True,
+                    "pqc_auth_enabled": True,
+                    "pqc_auth_policy": "enforce",
+                },
+            ),
+            (
+                "pqc-prefer-string-truthy-bools-empty-kex",
+                {
+                    **base_context,
+                    "ssh_supported_pqc_kex": [],
+                    "pqc_warn_weak_crypto": "true",
+                    "ssh_supports_warn_weak_crypto": "yes",
+                    "pqc_auth_enabled": "true",
+                    "pqc_auth_policy": "prefer",
+                },
+            ),
+            (
+                "string-falsy-bools",
+                {
+                    **base_context,
+                    "pqc_warn_weak_crypto": "false",
+                    "ssh_supports_warn_weak_crypto": "no",
+                    "pqc_auth_enabled": "false",
+                },
+            ),
+        ]
+
+        for case_name, ctx in cases:
+            with self.subTest(case=case_name):
+                jinja2_rendered = _render_with_jinja2(template, ctx, jinja2_mod)
+                stdlib_rendered = _render_with_stdlib(template, ctx)
+                self.assertEqual(jinja2_rendered, stdlib_rendered)
+                self.assertEqual(
+                    _render_extracted_ssh_config_template(template, ctx),
+                    jinja2_rendered,
+                )
+
+        # Prove `_render_extracted_ssh_config_template` uses real Jinja2 when
+        # available (supporting native Jinja2 filters such as `default(...)`).
+        self.assertEqual(
+            _render_extracted_ssh_config_template(
+                "User {{ missing_user | default('root') }}\n",
+                {},
+            ),
+            "User root\n",
+        )
+
+        # Prove missing `jinja2` falls back cleanly to the stdlib AST renderer.
+        expected = _render_with_jinja2(template, base_context, jinja2_mod)
+        with mock.patch.object(
+            sys.modules[__name__],
+            "_load_jinja2_optional",
+            return_value=None,
+        ):
+            self.assertEqual(
+                _render_extracted_ssh_config_template(template, base_context),
+                expected,
+            )
 
     def test_ansible_playbook_accept_host_ca_e2e(self) -> None:
         """Exercise real `ansible-playbook` rendering, validation, and shadowing detection."""
