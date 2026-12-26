@@ -338,3 +338,278 @@ class SshCertificatesSecurityTest(unittest.TestCase):
                 user_inspect,
                 rf"(?m)^[ \t]*Public key:[ \t]+\S+[ \t]+{re.escape(user_fp)}$",
             )
+
+
+class SshConfigHostOverridesTest(unittest.TestCase):
+    """Verify per-host User overrides in accept_host_ca and OpenSSH first-match semantics."""
+
+    @staticmethod
+    def _render_ssh_config_block(
+        *,
+        domain: str,
+        default_user: str = "root",
+        overrides: list[dict[str, object]] | None = None,
+        cert_file: str = "~/.ssh/geniroh-prod-klaus-cert.pub",
+        identity_file: str | None = None,
+        kex_algorithms: str | None = None,
+    ) -> str:
+        """Render the exact Host block structure written by tasks/accept_host_ca.yml."""
+        lines: list[str] = []
+        for override in overrides or []:
+            hosts = override["hosts"]
+            assert isinstance(hosts, list)
+            user = override["user"]
+            assert isinstance(user, str)
+            lines.append(f"Host {' '.join(hosts)}")
+            lines.append(f"  User {user}")
+            lines.append("")
+
+        lines.extend(
+            [
+                f"Host {domain}",
+                "  StrictHostKeyChecking yes",
+                f"  User {default_user}",
+                f"  CertificateFile {cert_file}",
+            ],
+        )
+        if identity_file is not None:
+            lines.append(f"  IdentityFile {identity_file}")
+        if kex_algorithms is not None:
+            lines.append(f"  KexAlgorithms {kex_algorithms}")
+        lines.extend(
+            [
+                "  AddKeysToAgent yes",
+                "  ControlMaster auto",
+                "  ControlPersist 600",
+                "  ForwardAgent no",
+            ],
+        )
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _ssh_resolve(config_path: Path, target: str) -> dict[str, list[str]]:
+        """Run `ssh -F <config> -G <target>` and parse effective key/value lines."""
+        proc = subprocess.run(
+            ["ssh", "-F", str(config_path), "-G", target],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        resolved: dict[str, list[str]] = {}
+        for line in proc.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                resolved.setdefault(parts[0].lower(), []).append(parts[1])
+        return resolved
+
+    def test_defaults_define_ssh_config_user_override_parameters(self) -> None:
+        defaults = _strip_comments(DEFAULTS_FILE.read_text(encoding="utf-8"))
+        self.assertIn('ssh_config_default_user: "root"', defaults)
+        self.assertIn("ssh_config_host_overrides: []", defaults)
+
+    def test_main_include_tasks_carry_subtask_tags(self) -> None:
+        """Dynamic include_tasks entries must declare their subtask tag so --tags works."""
+        chunks = _task_chunks((TASKS_DIR / "main.yml").read_text(encoding="utf-8"))
+        for subtask in (
+            "sign_host_key",
+            "accept_user_ca",
+            "sign_user_key",
+            "accept_host_ca",
+        ):
+            with self.subTest(subtask=subtask):
+                matching = [c for c in chunks if f'file: "{subtask}.yml"' in c]
+                self.assertEqual(len(matching), 1)
+                self.assertIn(f"- {subtask}", matching[0])
+
+    def test_accept_host_ca_renders_overrides_before_wildcard_and_validates_inputs(
+        self,
+    ) -> None:
+        content = _strip_comments(
+            (TASKS_DIR / "accept_host_ca.yml").read_text(encoding="utf-8"),
+        )
+        # Validate default user and override entries against SSH config injection.
+        self.assertIn("ssh_config_default_user is match('^[A-Za-z0-9._-]+$')", content)
+        self.assertIn("ssh_config_default_user is not regex('[\\r\\n]')", content)
+        self.assertIn("difference(['hosts', 'user'])", content)
+        self.assertIn("select('regex', '[\\r\\n]')", content)
+        self.assertIn("reject('match', '^[!A-Za-z0-9._*?:-]+$')", content)
+        self.assertIn("item.user is match('^[A-Za-z0-9._-]+$')", content)
+
+        # Override loop must appear strictly before the wildcard `Host {{ domain }}` stanza.
+        override_idx = content.index("{% for override in ssh_config_host_overrides %}")
+        override_host_idx = content.index("Host {{ override.hosts | join(' ') }}")
+        override_user_idx = content.index("User {{ override.user }}")
+        domain_host_idx = content.index("Host {{ domain }}")
+        default_user_idx = content.index("User {{ ssh_config_default_user }}")
+        self.assertLess(override_idx, override_host_idx)
+        self.assertLess(override_host_idx, override_user_idx)
+        self.assertLess(override_user_idx, domain_host_idx)
+        self.assertLess(domain_host_idx, default_user_idx)
+        self.assertNotIn("User root", content)
+
+    def test_override_validation_regexes_accept_valid_and_reject_injection(
+        self,
+    ) -> None:
+        content = _strip_comments(
+            (TASKS_DIR / "accept_host_ca.yml").read_text(encoding="utf-8"),
+        )
+        host_match = re.search(
+            r"item\.hosts\s*\|\s*reject\('match',\s*'([^']+)'\)",
+            content,
+        )
+        user_match = re.search(
+            r"item\.user is match\('([^']+)'\)",
+            content,
+        )
+        self.assertIsNotNone(host_match)
+        self.assertIsNotNone(user_match)
+        assert host_match is not None and user_match is not None
+
+        host_re = re.compile(host_match.group(1))
+        user_re = re.compile(user_match.group(1))
+        newline_re = re.compile(r"[\r\n]")
+
+        for valid_host in (
+            "nas-prod-0.internal.klaus.geniroh.com",
+            "frigate.internal.klaus.geniroh.com",
+            "frigate-prod-0.internal.klaus.geniroh.com",
+            "*.nix.internal.klaus.geniroh.com",
+            "!excluded.internal.klaus.geniroh.com",
+            "2001:db8::1",
+        ):
+            self.assertIsNone(newline_re.search(valid_host))
+            self.assertIsNotNone(
+                host_re.match(valid_host),
+                f"Should accept {valid_host!r}",
+            )
+
+        for invalid_host in (
+            "",
+            "host with spaces",
+            "nas.example.com\nProxyCommand evil",
+            "nas.example.com\rProxyCommand evil",
+            "nas.example.com\n",
+            "nas.example.com#comment",
+            "User=evil",
+        ):
+            accepted = (newline_re.search(invalid_host) is None) and (
+                host_re.match(invalid_host) is not None
+            )
+            self.assertFalse(accepted, f"Should reject {invalid_host!r}")
+
+        for valid_user in ("geniroh", "root", "deploy-user", "ops_1.0"):
+            self.assertIsNone(newline_re.search(valid_user))
+            self.assertIsNotNone(
+                user_re.match(valid_user),
+                f"Should accept {valid_user!r}",
+            )
+
+        for invalid_user in (
+            "",
+            "geniroh evil",
+            "geniroh\nProxyCommand evil",
+            "geniroh\n",
+            "geniroh\tProxyCommand",
+            "geniroh#comment",
+        ):
+            accepted = (newline_re.search(invalid_user) is None) and (
+                user_re.match(invalid_user) is not None
+            )
+            self.assertFalse(accepted, f"Should reject {invalid_user!r}")
+
+    def test_openssh_first_match_wins_and_inherits_wildcard_options(self) -> None:
+        """Verify with real `ssh -G` that pre-wildcard overrides set User while inheriting options."""
+        if shutil.which("ssh") is None:
+            self.skipTest("ssh not available")
+
+        overrides: list[dict[str, object]] = [
+            {
+                "hosts": [
+                    "nas-prod-0.internal.klaus.geniroh.com",
+                    "frigate.internal.klaus.geniroh.com",
+                    "frigate-prod-0.internal.klaus.geniroh.com",
+                ],
+                "user": "geniroh",
+            },
+            {
+                "hosts": ["*.internal.klaus.geniroh.com"],
+                "user": "ops",
+            },
+        ]
+        config_text = self._render_ssh_config_block(
+            domain="*klaus.geniroh.com",
+            default_user="root",
+            overrides=overrides,
+            cert_file="~/.ssh/geniroh-prod-klaus-cert.pub",
+            identity_file="~/.ssh/geniroh-prod-klaus",
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ssh_config_override_test_") as tmp:
+            cfg_path = Path(tmp) / "config"
+            cfg_path.write_text(config_text, encoding="utf-8")
+
+            # NixOS hosts get User geniroh AND inherit every wildcard option.
+            for nixos_host in (
+                "nas-prod-0.internal.klaus.geniroh.com",
+                "frigate.internal.klaus.geniroh.com",
+                "frigate-prod-0.internal.klaus.geniroh.com",
+            ):
+                with self.subTest(host=nixos_host):
+                    resolved = self._ssh_resolve(cfg_path, nixos_host)
+                    self.assertEqual(resolved["user"], ["geniroh"])
+                    self.assertIn(resolved["stricthostkeychecking"][0], {"yes", "true"})
+                    self.assertIn(
+                        "~/.ssh/geniroh-prod-klaus-cert.pub",
+                        resolved["certificatefile"],
+                    )
+                    self.assertIn(
+                        "~/.ssh/geniroh-prod-klaus",
+                        resolved["identityfile"],
+                    )
+                    self.assertIn(resolved["addkeystoagent"][0], {"yes", "true"})
+                    self.assertEqual(resolved["controlmaster"], ["auto"])
+                    self.assertEqual(resolved["controlpersist"], ["600"])
+                    self.assertEqual(resolved["forwardagent"], ["no"])
+
+            # Ordering between multiple overrides: second override applies to other internal hosts.
+            ops_resolved = self._ssh_resolve(
+                cfg_path,
+                "other.internal.klaus.geniroh.com",
+            )
+            self.assertEqual(ops_resolved["user"], ["ops"])
+            self.assertIn(
+                "~/.ssh/geniroh-prod-klaus-cert.pub",
+                ops_resolved["certificatefile"],
+            )
+
+            # Non-overridden host matching wildcard keeps default_user=root.
+            root_resolved = self._ssh_resolve(cfg_path, "curie.klaus.geniroh.com")
+            self.assertEqual(root_resolved["user"], ["root"])
+            self.assertIn(
+                "~/.ssh/geniroh-prod-klaus-cert.pub",
+                root_resolved["certificatefile"],
+            )
+
+            # Explicit CLI user@host still takes precedence over config User.
+            explicit_resolved = self._ssh_resolve(
+                cfg_path,
+                "root@nas-prod-0.internal.klaus.geniroh.com",
+            )
+            self.assertEqual(explicit_resolved["user"], ["root"])
+
+            # Prove ordering matters: placing overrides AFTER `Host *klaus.geniroh.com`
+            # loses to `User root` under OpenSSH's first-match-wins rule.
+            wrong_order_path = Path(tmp) / "config_wrong_order"
+            wrong_order_path.write_text(
+                "Host *klaus.geniroh.com\n"
+                "  User root\n"
+                "  CertificateFile ~/.ssh/geniroh-prod-klaus-cert.pub\n\n"
+                "Host nas-prod-0.internal.klaus.geniroh.com\n"
+                "  User geniroh\n",
+                encoding="utf-8",
+            )
+            wrong_resolved = self._ssh_resolve(
+                wrong_order_path,
+                "nas-prod-0.internal.klaus.geniroh.com",
+            )
+            self.assertEqual(wrong_resolved["user"], ["root"])

@@ -28,6 +28,11 @@
           - domain is defined and domain is string and (domain | trim | length) > 0
           - domain == (domain | trim)
           - domain is not regex('[\r\n]')
+          - ssh_config_default_user is defined and ssh_config_default_user is string and (ssh_config_default_user | trim | length) > 0
+          - ssh_config_default_user == (ssh_config_default_user | trim)
+          - ssh_config_default_user is not regex('[\r\n]')
+          - ssh_config_default_user is match('^[A-Za-z0-9._-]+$')
+          - ssh_config_host_overrides is defined and ssh_config_host_overrides is sequence and ssh_config_host_overrides is not string and ssh_config_host_overrides is not mapping
           - pqc_kex_policy in ["prefer", "enforce", "disabled"]
           - pqc_kex_algorithms is iterable and pqc_kex_algorithms is not string
           - (pqc_kex_algorithms | reject('match', '^[A-Za-z0-9._@-]+$') | list | length) == 0
@@ -42,7 +47,27 @@
               and bws_secret_ids[ca_type + '-' + ca_key_type] is string
               and (bws_secret_ids[ca_type + '-' + ca_key_type] | trim | length) > 0
             )
-        fail_msg: "Missing or invalid env, site, user, domain, PQC policy/algorithms, or hostca-pubopenssh secret ID."
+        fail_msg: "Missing or invalid env, site, user, domain, ssh_config_default_user, ssh_config_host_overrides, PQC policy/algorithms, or hostca-pubopenssh secret ID."
+
+    - name: "Validate SSH config host override entries"
+      ansible.builtin.assert:
+        that:
+          - item is mapping
+          - (item.keys() | list | difference(['hosts', 'user']) | length) == 0
+          - item.hosts is defined and item.hosts is sequence and item.hosts is not string and item.hosts is not mapping
+          - (item.hosts | length) > 0
+          - (item.hosts | reject('string') | list | length) == 0
+          - (item.hosts | select('regex', '[\r\n]') | list | length) == 0
+          - (item.hosts | reject('match', '^[!A-Za-z0-9._*?:-]+$') | list | length) == 0
+          - item.user is defined and item.user is string and (item.user | trim | length) > 0
+          - item.user == (item.user | trim)
+          - item.user is not regex('[\r\n]')
+          - item.user is match('^[A-Za-z0-9._-]+$')
+        fail_msg: >-
+          Each ssh_config_host_overrides entry must be a mapping with only 'hosts' (non-empty list of valid
+          OpenSSH Host pattern tokens with no whitespace/newlines) and 'user' (valid SSH username).
+      loop: "{{ ssh_config_host_overrides }}"
+      when: ssh_config_host_overrides | length > 0
 
     - name: "Verify local OpenSSH supports composite PQC host certificates before editing known_hosts"
       when: pqc_auth_enabled | bool
@@ -192,9 +217,14 @@
           # using key: {{ user_ssh_key_filename }} (source: {{ user_key_source }})
           # Source: https://github.com/genirohtea/ssh-certs
           # Configured via: ansible/setup_user_workstation.sh (accept_host_ca tag)
+          {% for override in ssh_config_host_overrides %}
+          Host {{ override.hosts | join(' ') }}
+            User {{ override.user }}
+
+          {% endfor %}
           Host {{ domain }}
             StrictHostKeyChecking yes
-            User root
+            User {{ ssh_config_default_user }}
             CertificateFile ~/.ssh/{{ user_ssh_key_filename }}-cert.pub
           {% if user_key_source == "generate" %}
             IdentityFile ~/.ssh/{{ user_ssh_key_filename }}

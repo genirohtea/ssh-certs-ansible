@@ -9,18 +9,26 @@
       ansible.builtin.include_tasks:
         file: "sign_host_key.yml"
       when: sign_host_key | bool
+      tags:
+        - sign_host_key
 
     - name: "Accept user certificate"
       ansible.builtin.include_tasks:
         file: "accept_user_ca.yml"
       when: accept_user_ca | bool
+      tags:
+        - accept_user_ca
 
     - name: "Sign user key"
       ansible.builtin.include_tasks:
         file: "sign_user_key.yml"
       when: sign_user_key | bool
+      tags:
+        - sign_user_key
 
     - name: "Accept host certificate"
       ansible.builtin.include_tasks:
         file: "accept_host_ca.yml"
       when: accept_host_ca | bool
+      tags:
+        - accept_host_ca

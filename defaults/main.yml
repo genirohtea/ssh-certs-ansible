@@ -29,6 +29,28 @@ user_key_type: "ed25519"
 # Path to the server's SSH host private key signed by sign_host_key.
 host_key_path: "/etc/ssh/ssh_host_ed25519_key"
 
+# Default SSH login user emitted in the primary `Host {{ domain }}` stanza
+# written to `~/.ssh/config` by `accept_host_ca`.
+ssh_config_default_user: "root"
+
+# Optional ordered list of per-host `User` overrides emitted inside the same
+# managed block immediately BEFORE `Host {{ domain }}`. Because OpenSSH uses
+# first-match-wins per option, matching hosts get their overridden `User` while
+# still inheriting `StrictHostKeyChecking`, `CertificateFile`, `IdentityFile`,
+# KEX/PQC directives, and multiplexing settings from `Host {{ domain }}`.
+#
+# Each entry must be a mapping with:
+#   hosts: non-empty list of OpenSSH Host pattern tokens (no whitespace/newlines)
+#   user:  SSH login username (no whitespace/newlines)
+#
+# Example:
+#   ssh_config_host_overrides:
+#     - hosts:
+#         - "nas-prod-0.internal.example.com"
+#         - "frigate.internal.example.com"
+#       user: "admin"
+ssh_config_host_overrides: []
+
 # Post-Quantum Key Exchange (KEX) hardening policy for sshd_config and ~/.ssh/config:
 #   "prefer"   — prepend `^` so supported hybrid PQ KEX algorithms are negotiated
 #                first while keeping classical fallback for older peers.
