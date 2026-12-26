@@ -74,6 +74,30 @@ The Terraform configuration in this repo (`terraform/deployments/`) creates the 
 > **Bitwarden Desktop SSH Agent note:** Bitwarden's SSH agent does not yet support composite PQC keys (`ssh-mldsa44-ed25519`). For end-to-end PQC user authentication, use `user_key_source: "generate"` or native
 > OpenSSH >= 10.6 `ssh-agent`.
 
+### SSH config precedence & override behavior
+
+- **Earlier `Host` stanzas shadow managed entries:** `accept_host_ca` appends its managed block to `~/.ssh/config` (EOF by default). Because OpenSSH uses first-match-wins per option, any **earlier** `Host`
+  stanza setting `User` (such as a top-level `Host *`) shadows both `ssh_config_host_overrides` and `ssh_config_default_user` — keep catch-all `Host *` stanzas at the bottom of `~/.ssh/config`. For literal
+  (non-wildcard, non-negated) override hosts, `accept_host_ca` runs a read-only `ssh -F ~/.ssh/config -G <host>` verification check after writing and fails cleanly if the effective `User` is shadowed.
+- **Case-sensitivity & ordering:** OpenSSH `Host` matching is case-sensitive, and entries in `ssh_config_host_overrides` are evaluated top-to-bottom (first-match-wins) immediately before `Host {{ domain }}`.
+- **Option inheritance:** Only override hosts that also match `{{ domain }}` inherit the wildcard stanza's security and multiplexing options (`StrictHostKeyChecking`, `CertificateFile`, `IdentityFile`, KEX/PQC
+  directives, `ControlMaster`, `ForwardAgent`).
+- **Input validation:** Each override's `hosts` list must include at least one positive (non-negated) pattern and rejects bare `*`, leading `-`, and malformed `!` tokens (allowing only an optional single
+  leading `!` for exclusions). Both `ssh_config_default_user` and override `user` must match `^[A-Za-z0-9_][A-Za-z0-9._-]*$`.
+
+## Tags
+
+Every sub-task is tagged on both its dynamic `include_tasks` entry in `tasks/main.yml` and its task block, so `--tags` / `--skip-tags` can target individual stages (each sub-task still requires its boolean
+toggle to be `true`):
+
+| Tag                | Scope                                                                                     |
+| ------------------ | ----------------------------------------------------------------------------------------- |
+| `ssh_certificates` | All enabled sub-tasks in the role                                                         |
+| `sign_host_key`    | Sign the server host key and configure `sshd` (`sign_host_key: true`)                     |
+| `accept_user_ca`   | Install the User CA public key and configure `TrustedUserCAKeys` (`accept_user_ca: true`) |
+| `sign_user_key`    | Generate or read from `ssh-agent` and sign the user SSH key (`sign_user_key: true`)       |
+| `accept_host_ca`   | Update `~/.ssh/known_hosts` and `~/.ssh/config` stanzas only (`accept_host_ca: true`)     |
+
 ## Dependencies
 
 No role dependencies. Collection dependencies are declared in `meta/main.yml` and `requirements.yml`.

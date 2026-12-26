@@ -6,12 +6,17 @@ without extra dependencies.
 
 from __future__ import annotations
 
+import ast
+import json
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 ROLE_ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = ROLE_ROOT / "tasks"
@@ -340,57 +345,294 @@ class SshCertificatesSecurityTest(unittest.TestCase):
             )
 
 
+def _extract_ssh_config_block_template(content: str) -> str:
+    """Extract the literal `block: |` SSH config template from tasks/accept_host_ca.yml."""
+    chunks = re.split(r"(?m)^(?=\s*-\s+name:)", content)
+    matching = [
+        chunk
+        for chunk in chunks
+        if '"Add host stanza to ssh config"' in chunk
+        and 'path: "~/.ssh/config"' in chunk
+    ]
+    if len(matching) != 1:
+        raise AssertionError(
+            f"Expected 1 SSH config blockinfile task, found {len(matching)}",
+        )
+
+    lines = matching[0].splitlines()
+    block_start: int | None = None
+    block_key_indent = 0
+    for idx, line in enumerate(lines):
+        match = re.match(r"^(?P<indent>[ ]*)block:\s*\|\s*$", line)
+        if match:
+            block_start = idx + 1
+            block_key_indent = len(match.group("indent"))
+            break
+    if block_start is None:
+        raise AssertionError("Could not find `block: |` in SSH config blockinfile task")
+
+    raw_block_lines: list[str] = []
+    for line in lines[block_start:]:
+        if line.strip() == "":
+            raw_block_lines.append("")
+            continue
+        leading_spaces = len(line) - len(line.lstrip(" "))
+        if leading_spaces <= block_key_indent:
+            break
+        raw_block_lines.append(line)
+
+    while raw_block_lines and raw_block_lines[-1] == "":
+        raw_block_lines.pop()
+
+    first_non_empty = next((line for line in raw_block_lines if line != ""), None)
+    if first_non_empty is None:
+        raise AssertionError("Extracted SSH config `block: |` template is empty")
+    content_indent = len(first_non_empty) - len(first_non_empty.lstrip(" "))
+
+    dedented: list[str] = []
+    for line in raw_block_lines:
+        if line == "":
+            dedented.append("")
+        else:
+            if not line.startswith(" " * content_indent):
+                raise AssertionError(
+                    f"Unexpected indentation in `block: |` line: {line!r}",
+                )
+            dedented.append(line[content_indent:])
+    return "\n".join(dedented) + "\n"
+
+
+def _jinja_to_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "1", "on"}:
+            return True
+        if lowered in {"false", "no", "0", "off", ""}:
+            return False
+    return bool(value)
+
+
+def _eval_jinja_ast(node: ast.AST, env: Mapping[str, Any]) -> Any:
+    """Evaluate the restricted Jinja2 expression subset used in role templates."""
+    if isinstance(node, ast.Expression):
+        return _eval_jinja_ast(node.body, env)
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise AssertionError(f"Undefined template variable: {node.id!r}")
+        return env[node.id]
+    if isinstance(node, ast.Attribute):
+        target = _eval_jinja_ast(node.value, env)
+        if not isinstance(target, Mapping) or node.attr not in target:
+            raise AssertionError(
+                f"Cannot access attribute {node.attr!r} on {target!r}",
+            )
+        return target[node.attr]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return not _jinja_to_bool(_eval_jinja_ast(node.operand, env))
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            result: Any = True
+            for value_node in node.values:
+                result = _eval_jinja_ast(value_node, env)
+                if not _jinja_to_bool(result):
+                    return result
+            return result
+        if isinstance(node.op, ast.Or):
+            result = False
+            for value_node in node.values:
+                result = _eval_jinja_ast(value_node, env)
+                if _jinja_to_bool(result):
+                    return result
+            return result
+    if isinstance(node, ast.Compare):
+        left = _eval_jinja_ast(node.left, env)
+        for op, comparator in zip(node.ops, node.comparators, strict=True):
+            right = _eval_jinja_ast(comparator, env)
+            if isinstance(op, ast.Eq):
+                matched = left == right
+            elif isinstance(op, ast.NotEq):
+                matched = left != right
+            elif isinstance(op, ast.Lt):
+                matched = left < right
+            elif isinstance(op, ast.LtE):
+                matched = left <= right
+            elif isinstance(op, ast.Gt):
+                matched = left > right
+            elif isinstance(op, ast.GtE):
+                matched = left >= right
+            elif isinstance(op, ast.In):
+                matched = left in right
+            else:
+                raise TypeError(f"Unsupported comparison operator: {ast.dump(op)}")
+            if not matched:
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.IfExp):
+        branch = (
+            node.body
+            if _jinja_to_bool(_eval_jinja_ast(node.test, env))
+            else node.orelse
+        )
+        return _eval_jinja_ast(branch, env)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        lhs = _eval_jinja_ast(node.left, env)
+        rhs = node.right
+        if isinstance(rhs, ast.Name):
+            if rhs.id == "length":
+                return len(lhs)
+            if rhs.id == "bool":
+                return _jinja_to_bool(lhs)
+        if (
+            isinstance(rhs, ast.Call)
+            and isinstance(rhs.func, ast.Name)
+            and rhs.func.id == "join"
+            and len(rhs.args) == 1
+            and not rhs.keywords
+        ):
+            sep = _eval_jinja_ast(rhs.args[0], env)
+            if not isinstance(sep, str):
+                raise AssertionError(f"join separator must be str, got {sep!r}")
+            return sep.join(str(item) for item in lhs)
+        raise AssertionError(f"Unsupported Jinja filter: {ast.dump(rhs)}")
+    raise AssertionError(f"Unsupported Jinja expression AST node: {ast.dump(node)}")
+
+
+def _eval_jinja_expr(expr: str, env: Mapping[str, Any]) -> Any:
+    return _eval_jinja_ast(ast.parse(expr.strip(), mode="eval"), env)
+
+
+def _render_jinja_lines(
+    lines: list[str],
+    start: int,
+    env: Mapping[str, Any],
+    *,
+    stop_tag: str | None = None,
+) -> tuple[list[str], int]:
+    """Render lines from an extracted Ansible Jinja2 block (trim_blocks=True)."""
+    output: list[str] = []
+    idx = start
+    while idx < len(lines):
+        line = lines[idx]
+        tag_match = re.match(r"^\s*\{%\s*(.*?)\s*%\}\s*$", line)
+        if tag_match:
+            tag = tag_match.group(1)
+            if stop_tag is not None and tag == stop_tag:
+                return output, idx + 1
+            for_match = re.match(r"^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$", tag)
+            if for_match:
+                loop_var, iter_expr = for_match.group(1), for_match.group(2)
+                iterable = _eval_jinja_expr(iter_expr, env)
+                body_start = idx + 1
+                body_end = _find_matching_end_tag(lines, body_start, "for", "endfor")
+                for element in iterable:
+                    loop_env = dict(env)
+                    loop_env[loop_var] = element
+                    rendered, _ = _render_jinja_lines(
+                        lines,
+                        body_start,
+                        loop_env,
+                        stop_tag="endfor",
+                    )
+                    output.extend(rendered)
+                idx = body_end
+                continue
+            if_match = re.match(r"^if\s+(.+)$", tag)
+            if if_match:
+                cond = _jinja_to_bool(_eval_jinja_expr(if_match.group(1), env))
+                body_start = idx + 1
+                body_end = _find_matching_end_tag(lines, body_start, "if", "endif")
+                if cond:
+                    rendered, _ = _render_jinja_lines(
+                        lines,
+                        body_start,
+                        env,
+                        stop_tag="endif",
+                    )
+                    output.extend(rendered)
+                idx = body_end
+                continue
+            raise AssertionError(f"Unsupported or unmatched Jinja tag: {tag!r}")
+
+        if "{%" in line or "%}" in line:
+            raise AssertionError(f"Inline Jinja block tag not supported: {line!r}")
+
+        rendered_line = re.sub(
+            r"\{\{\s*(.*?)\s*\}\}",
+            lambda m: str(_eval_jinja_expr(m.group(1), env)),
+            line,
+        )
+        if "{{" in rendered_line or "}}" in rendered_line:
+            raise AssertionError(f"Unrendered Jinja expression in {rendered_line!r}")
+        output.append(rendered_line)
+        idx += 1
+
+    if stop_tag is not None:
+        raise AssertionError(f"Unclosed Jinja block: missing {{% {stop_tag} %}}")
+    return output, idx
+
+
+def _find_matching_end_tag(
+    lines: list[str],
+    start: int,
+    open_kw: str,
+    close_kw: str,
+) -> int:
+    depth = 1
+    idx = start
+    while idx < len(lines):
+        tag_match = re.match(r"^\s*\{%\s*(.*?)\s*%\}\s*$", lines[idx])
+        if tag_match:
+            tag = tag_match.group(1)
+            if re.match(rf"^{open_kw}\b", tag):
+                depth += 1
+            elif tag == close_kw:
+                depth -= 1
+                if depth == 0:
+                    return idx + 1
+        idx += 1
+    raise AssertionError(f"Unclosed Jinja block: missing {{% {close_kw} %}}")
+
+
+def _render_extracted_ssh_config_template(
+    template: str,
+    context: Mapping[str, Any],
+) -> str:
+    rendered_lines, _ = _render_jinja_lines(template.splitlines(), 0, context)
+    return "\n".join(rendered_lines) + "\n"
+
+
+def _find_working_ansible_playbook() -> str | None:
+    """Return an executable `ansible-playbook` path if present and non-interactive."""
+    exe = shutil.which("ansible-playbook")
+    if exe is None:
+        return None
+    try:
+        probe = subprocess.run(
+            [exe, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return exe if probe.returncode == 0 else None
+
+
 class SshConfigHostOverridesTest(unittest.TestCase):
     """Verify per-host User overrides in accept_host_ca and OpenSSH first-match semantics."""
-
-    @staticmethod
-    def _render_ssh_config_block(
-        *,
-        domain: str,
-        default_user: str = "root",
-        overrides: list[dict[str, object]] | None = None,
-        cert_file: str = "~/.ssh/geniroh-prod-klaus-cert.pub",
-        identity_file: str | None = None,
-        kex_algorithms: str | None = None,
-    ) -> str:
-        """Render the exact Host block structure written by tasks/accept_host_ca.yml."""
-        lines: list[str] = []
-        for override in overrides or []:
-            hosts = override["hosts"]
-            assert isinstance(hosts, list)
-            user = override["user"]
-            assert isinstance(user, str)
-            lines.append(f"Host {' '.join(hosts)}")
-            lines.append(f"  User {user}")
-            lines.append("")
-
-        lines.extend(
-            [
-                f"Host {domain}",
-                "  StrictHostKeyChecking yes",
-                f"  User {default_user}",
-                f"  CertificateFile {cert_file}",
-            ],
-        )
-        if identity_file is not None:
-            lines.append(f"  IdentityFile {identity_file}")
-        if kex_algorithms is not None:
-            lines.append(f"  KexAlgorithms {kex_algorithms}")
-        lines.extend(
-            [
-                "  AddKeysToAgent yes",
-                "  ControlMaster auto",
-                "  ControlPersist 600",
-                "  ForwardAgent no",
-            ],
-        )
-        return "\n".join(lines) + "\n"
 
     @staticmethod
     def _ssh_resolve(config_path: Path, target: str) -> dict[str, list[str]]:
         """Run `ssh -F <config> -G <target>` and parse effective key/value lines."""
         proc = subprocess.run(
-            ["ssh", "-F", str(config_path), "-G", target],
+            ["ssh", "-F", str(config_path), "-G", "--", target],
             check=True,
             capture_output=True,
             text=True,
@@ -427,13 +669,34 @@ class SshConfigHostOverridesTest(unittest.TestCase):
         content = _strip_comments(
             (TASKS_DIR / "accept_host_ca.yml").read_text(encoding="utf-8"),
         )
-        # Validate default user and override entries against SSH config injection.
-        self.assertIn("ssh_config_default_user is match('^[A-Za-z0-9._-]+$')", content)
+        # Validate default user and override entries against SSH config/argument injection.
+        self.assertIn(
+            "ssh_config_default_user is match('^[A-Za-z0-9_][A-Za-z0-9._-]*$')",
+            content,
+        )
         self.assertIn("ssh_config_default_user is not regex('[\\r\\n]')", content)
         self.assertIn("difference(['hosts', 'user'])", content)
         self.assertIn("select('regex', '[\\r\\n]')", content)
-        self.assertIn("reject('match', '^[!A-Za-z0-9._*?:-]+$')", content)
-        self.assertIn("item.user is match('^[A-Za-z0-9._-]+$')", content)
+        self.assertIn(
+            "reject('match', '^!?[A-Za-z0-9._*?:][A-Za-z0-9._*?:-]*$')",
+            content,
+        )
+        self.assertIn("select('match', '^[*]+$')", content)
+        self.assertIn(
+            "(item.hosts | reject('match', '^!') | list | length) > 0",
+            content,
+        )
+        self.assertIn(
+            "item.user is match('^[A-Za-z0-9_][A-Za-z0-9._-]*$')",
+            content,
+        )
+
+        # Post-write read-only shadowing verification must be guarded and non-mutating.
+        self.assertIn("not ansible_check_mode", content)
+        self.assertIn("ssh_config_host_overrides | length > 0", content)
+        self.assertIn("_ssh_literal_override_checks_json", content)
+        self.assertIn("- -G", content)
+        self.assertIn("changed_when: false", content)
 
         # Override loop must appear strictly before the wildcard `Host {{ domain }}` stanza.
         override_idx = content.index("{% for override in ssh_config_host_overrides %}")
@@ -454,7 +717,19 @@ class SshConfigHostOverridesTest(unittest.TestCase):
             (TASKS_DIR / "accept_host_ca.yml").read_text(encoding="utf-8"),
         )
         host_match = re.search(
-            r"item\.hosts\s*\|\s*reject\('match',\s*'([^']+)'\)",
+            r"item\.hosts\s*\|\s*reject\('match',\s*'([^']+)'\)\s*\|\s*list\s*\|\s*length\)\s*==\s*0",
+            content,
+        )
+        bare_star_match = re.search(
+            r"item\.hosts\s*\|\s*select\('match',\s*'([^']+)'\)\s*\|\s*list\s*\|\s*length\)\s*==\s*0",
+            content,
+        )
+        positive_host_match = re.search(
+            r"item\.hosts\s*\|\s*reject\('match',\s*'([^']+)'\)\s*\|\s*list\s*\|\s*length\)\s*>\s*0",
+            content,
+        )
+        default_user_match = re.search(
+            r"ssh_config_default_user is match\('([^']+)'\)",
             content,
         )
         user_match = re.search(
@@ -462,12 +737,38 @@ class SshConfigHostOverridesTest(unittest.TestCase):
             content,
         )
         self.assertIsNotNone(host_match)
+        self.assertIsNotNone(bare_star_match)
+        self.assertIsNotNone(positive_host_match)
+        self.assertIsNotNone(default_user_match)
         self.assertIsNotNone(user_match)
-        assert host_match is not None and user_match is not None
+        assert (
+            host_match is not None
+            and bare_star_match is not None
+            and positive_host_match is not None
+            and default_user_match is not None
+            and user_match is not None
+        )
+        self.assertEqual(default_user_match.group(1), user_match.group(1))
 
         host_re = re.compile(host_match.group(1))
+        bare_star_re = re.compile(bare_star_match.group(1))
+        negation_re = re.compile(positive_host_match.group(1))
+        default_user_re = re.compile(default_user_match.group(1))
         user_re = re.compile(user_match.group(1))
         newline_re = re.compile(r"[\r\n]")
+
+        def host_token_accepted(token: str) -> bool:
+            return (
+                newline_re.search(token) is None
+                and host_re.match(token) is not None
+                and bare_star_re.match(token) is None
+            )
+
+        def host_list_accepted(tokens: list[str]) -> bool:
+            if not tokens or not all(host_token_accepted(tok) for tok in tokens):
+                return False
+            positive = [tok for tok in tokens if negation_re.match(tok) is None]
+            return len(positive) > 0
 
         for valid_host in (
             "nas-prod-0.internal.klaus.geniroh.com",
@@ -475,73 +776,163 @@ class SshConfigHostOverridesTest(unittest.TestCase):
             "frigate-prod-0.internal.klaus.geniroh.com",
             "*.nix.internal.klaus.geniroh.com",
             "!excluded.internal.klaus.geniroh.com",
+            "!*.staging.internal.klaus.geniroh.com",
+            "host-?.internal.klaus.geniroh.com",
             "2001:db8::1",
+            "::1",
         ):
-            self.assertIsNone(newline_re.search(valid_host))
-            self.assertIsNotNone(
-                host_re.match(valid_host),
-                f"Should accept {valid_host!r}",
+            self.assertTrue(
+                host_token_accepted(valid_host),
+                f"Should accept host token {valid_host!r}",
             )
 
         for invalid_host in (
             "",
+            "!",
+            "!!nas-prod-0.internal.klaus.geniroh.com",
+            "!!foo",
+            "foo!bar",
+            "*",
+            "**",
+            "-evil",
+            "!-evil",
+            "--tags",
             "host with spaces",
             "nas.example.com\nProxyCommand evil",
             "nas.example.com\rProxyCommand evil",
             "nas.example.com\n",
             "nas.example.com#comment",
             "User=evil",
+            "nås.example.com",
         ):
-            accepted = (newline_re.search(invalid_host) is None) and (
-                host_re.match(invalid_host) is not None
+            self.assertFalse(
+                host_token_accepted(invalid_host),
+                f"Should reject host token {invalid_host!r}",
             )
-            self.assertFalse(accepted, f"Should reject {invalid_host!r}")
 
-        for valid_user in ("geniroh", "root", "deploy-user", "ops_1.0"):
+        # Negation-only host lists must be rejected even when individual tokens are well-formed.
+        for invalid_host_list in (
+            [],
+            ["!watt.klaus.geniroh.com"],
+            ["!a.example.com", "!b.example.com"],
+            ["*"],
+            ["nas.example.com", "*"],
+        ):
+            self.assertFalse(
+                host_list_accepted(invalid_host_list),
+                f"Should reject host list {invalid_host_list!r}",
+            )
+
+        self.assertTrue(
+            host_list_accepted(
+                ["*.internal.klaus.geniroh.com", "!watt.internal.klaus.geniroh.com"],
+            ),
+        )
+
+        for valid_user in ("geniroh", "root", "deploy-user", "ops_1.0", "_apt"):
             self.assertIsNone(newline_re.search(valid_user))
             self.assertIsNotNone(
+                default_user_re.match(valid_user),
+                f"ssh_config_default_user should accept {valid_user!r}",
+            )
+            self.assertIsNotNone(
                 user_re.match(valid_user),
-                f"Should accept {valid_user!r}",
+                f"item.user should accept {valid_user!r}",
             )
 
         for invalid_user in (
             "",
+            "-evil",
+            "-oProxyCommand",
+            "--tags",
+            "-",
+            ".",
+            "..",
+            ".hidden",
             "geniroh evil",
             "geniroh\nProxyCommand evil",
             "geniroh\n",
             "geniroh\tProxyCommand",
             "geniroh#comment",
+            "üser",
         ):
-            accepted = (newline_re.search(invalid_user) is None) and (
-                user_re.match(invalid_user) is not None
-            )
-            self.assertFalse(accepted, f"Should reject {invalid_user!r}")
+            for label, regex in (
+                ("ssh_config_default_user", default_user_re),
+                ("item.user", user_re),
+            ):
+                accepted = (newline_re.search(invalid_user) is None) and (
+                    regex.match(invalid_user) is not None
+                )
+                self.assertFalse(
+                    accepted,
+                    f"{label} should reject {invalid_user!r}",
+                )
 
     def test_openssh_first_match_wins_and_inherits_wildcard_options(self) -> None:
-        """Verify with real `ssh -G` that pre-wildcard overrides set User while inheriting options."""
+        """Render the actual `block: |` from accept_host_ca.yml and verify via `ssh -G`."""
         if shutil.which("ssh") is None:
             self.skipTest("ssh not available")
 
-        overrides: list[dict[str, object]] = [
-            {
-                "hosts": [
-                    "nas-prod-0.internal.klaus.geniroh.com",
-                    "frigate.internal.klaus.geniroh.com",
-                    "frigate-prod-0.internal.klaus.geniroh.com",
-                ],
-                "user": "geniroh",
-            },
-            {
-                "hosts": ["*.internal.klaus.geniroh.com"],
-                "user": "ops",
-            },
-        ]
-        config_text = self._render_ssh_config_block(
-            domain="*klaus.geniroh.com",
-            default_user="root",
-            overrides=overrides,
-            cert_file="~/.ssh/geniroh-prod-klaus-cert.pub",
-            identity_file="~/.ssh/geniroh-prod-klaus",
+        raw_task_file = (TASKS_DIR / "accept_host_ca.yml").read_text(encoding="utf-8")
+        template = _extract_ssh_config_block_template(raw_task_file)
+
+        base_context: dict[str, Any] = {
+            "domain": "*klaus.geniroh.com",
+            "ssh_config_default_user": "root",
+            "user_ssh_key_filename": "geniroh-prod-klaus",
+            "user_key_source": "generate",
+            "pqc_kex_policy": "prefer",
+            "ssh_supported_pqc_kex": [
+                "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512@openssh.com",
+            ],
+            "pqc_warn_weak_crypto": False,
+            "ssh_supports_warn_weak_crypto": False,
+            "pqc_auth_enabled": False,
+            "pqc_auth_policy": "prefer",
+            "pqc_cert_algorithm": "ssh-mldsa44-ed25519-cert",
+            "pqc_key_algorithm": "ssh-mldsa44-ed25519",
+            "ssh_config_host_overrides": [
+                {
+                    "hosts": [
+                        "nas-prod-0.internal.klaus.geniroh.com",
+                        "frigate.internal.klaus.geniroh.com",
+                        "frigate-prod-0.internal.klaus.geniroh.com",
+                    ],
+                    "user": "geniroh",
+                },
+                {
+                    "hosts": [
+                        "*.internal.klaus.geniroh.com",
+                        "!watt.internal.klaus.geniroh.com",
+                    ],
+                    "user": "ops",
+                },
+            ],
+        }
+        config_text = _render_extracted_ssh_config_template(template, base_context)
+        self.assertIn(
+            "Host nas-prod-0.internal.klaus.geniroh.com "
+            "frigate.internal.klaus.geniroh.com "
+            "frigate-prod-0.internal.klaus.geniroh.com\n"
+            "  User geniroh\n\n"
+            "Host *.internal.klaus.geniroh.com !watt.internal.klaus.geniroh.com\n"
+            "  User ops\n\n"
+            "Host *klaus.geniroh.com\n",
+            config_text,
+        )
+
+        # Empty overrides must omit override stanzas without stray blank lines.
+        empty_context = dict(base_context)
+        empty_context["ssh_config_host_overrides"] = []
+        empty_config_text = _render_extracted_ssh_config_template(
+            template,
+            empty_context,
+        )
+        self.assertIn(
+            "# Configured via: ansible/setup_user_workstation.sh (accept_host_ca tag)\n"
+            "Host *klaus.geniroh.com\n",
+            empty_config_text,
         )
 
         with tempfile.TemporaryDirectory(prefix="ssh_config_override_test_") as tmp:
@@ -566,6 +957,11 @@ class SshConfigHostOverridesTest(unittest.TestCase):
                         "~/.ssh/geniroh-prod-klaus",
                         resolved["identityfile"],
                     )
+                    self.assertTrue(
+                        resolved["kexalgorithms"][0].startswith(
+                            "mlkem768x25519-sha256",
+                        ),
+                    )
                     self.assertIn(resolved["addkeystoagent"][0], {"yes", "true"})
                     self.assertEqual(resolved["controlmaster"], ["auto"])
                     self.assertEqual(resolved["controlpersist"], ["600"])
@@ -580,6 +976,17 @@ class SshConfigHostOverridesTest(unittest.TestCase):
             self.assertIn(
                 "~/.ssh/geniroh-prod-klaus-cert.pub",
                 ops_resolved["certificatefile"],
+            )
+
+            # Negated host is excluded from the `ops` override and falls through to default_user=root.
+            excluded_resolved = self._ssh_resolve(
+                cfg_path,
+                "watt.internal.klaus.geniroh.com",
+            )
+            self.assertEqual(excluded_resolved["user"], ["root"])
+            self.assertIn(
+                "~/.ssh/geniroh-prod-klaus-cert.pub",
+                excluded_resolved["certificatefile"],
             )
 
             # Non-overridden host matching wildcard keeps default_user=root.
@@ -597,6 +1004,18 @@ class SshConfigHostOverridesTest(unittest.TestCase):
             )
             self.assertEqual(explicit_resolved["user"], ["root"])
 
+            # Earlier `Host *` setting `User` shadows the rendered managed block.
+            shadowed_path = Path(tmp) / "config_shadowed"
+            shadowed_path.write_text(
+                "Host *\n  User shadowed_user\n\n" + config_text,
+                encoding="utf-8",
+            )
+            shadowed_resolved = self._ssh_resolve(
+                shadowed_path,
+                "nas-prod-0.internal.klaus.geniroh.com",
+            )
+            self.assertEqual(shadowed_resolved["user"], ["shadowed_user"])
+
             # Prove ordering matters: placing overrides AFTER `Host *klaus.geniroh.com`
             # loses to `User root` under OpenSSH's first-match-wins rule.
             wrong_order_path = Path(tmp) / "config_wrong_order"
@@ -613,3 +1032,382 @@ class SshConfigHostOverridesTest(unittest.TestCase):
                 "nas-prod-0.internal.klaus.geniroh.com",
             )
             self.assertEqual(wrong_resolved["user"], ["root"])
+
+    def test_ansible_playbook_accept_host_ca_e2e(self) -> None:
+        """Exercise real `ansible-playbook` rendering, validation, and shadowing detection."""
+        ansible_playbook = _find_working_ansible_playbook()
+        if ansible_playbook is None or shutil.which("ssh") is None:
+            self.skipTest("working ansible-playbook and ssh required for E2E test")
+
+        with tempfile.TemporaryDirectory(prefix="ssh_certs_ansible_e2e_") as tmp:
+            tmp_path = Path(tmp)
+            roles_dir = tmp_path / "roles"
+            roles_dir.mkdir()
+            (roles_dir / "ssh_certificates").symlink_to(ROLE_ROOT)
+
+            lookup_dir = (
+                tmp_path
+                / "collections"
+                / "ansible_collections"
+                / "community"
+                / "general"
+                / "plugins"
+                / "lookup"
+            )
+            lookup_dir.mkdir(parents=True)
+            (lookup_dir / "bitwarden_secrets_manager.py").write_text(
+                "from ansible.plugins.lookup import LookupBase\n\n"
+                "class LookupModule(LookupBase):\n"
+                "    def run(self, terms, variables=None, **kwargs):\n"
+                '        return [{"value": "ssh-ed25519 '
+                "AAAAC3NzaC1lZDI1NTE5AAAAIDxg6A6cc9BDPKGZhxotwaXvkEigf2a6jLwiV4PeqbyN "
+                'test-host-ca"}]\n',
+                encoding="utf-8",
+            )
+
+            playbook = tmp_path / "playbook.yml"
+            playbook.write_text(
+                "---\n"
+                "- name: Exercise accept_host_ca\n"
+                "  hosts: localhost\n"
+                "  connection: local\n"
+                "  gather_facts: false\n"
+                "  roles:\n"
+                "    - role: ssh_certificates\n"
+                "      vars:\n"
+                "        accept_host_ca: true\n"
+                '        env: "prod"\n'
+                '        site: "klaus"\n'
+                '        user: "geniroh"\n'
+                '        domain: "*klaus.geniroh.com"\n'
+                "        bws_secret_ids:\n"
+                '          hostca-pubopenssh: "test-hostca-pub"\n',
+                encoding="utf-8",
+            )
+
+            def run_play(
+                home_dir: Path,
+                extra_vars: dict[str, Any],
+                *,
+                check_mode: bool = False,
+            ) -> subprocess.CompletedProcess[str]:
+                home_dir.mkdir(parents=True, exist_ok=True)
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "HOME": str(home_dir),
+                        "ANSIBLE_ROLES_PATH": str(roles_dir),
+                        "ANSIBLE_COLLECTIONS_PATH": str(tmp_path / "collections"),
+                        "ANSIBLE_LOCAL_TEMP": str(tmp_path / "ansible_tmp"),
+                        "ANSIBLE_REMOTE_TEMP": str(tmp_path / "ansible_tmp"),
+                        "ANSIBLE_RETRY_FILES_ENABLED": "false",
+                        "ANSIBLE_DEPRECATION_WARNINGS": "false",
+                    },
+                )
+                cmd = [
+                    ansible_playbook,
+                    "-i",
+                    "localhost,",
+                    str(playbook),
+                    "--tags",
+                    "accept_host_ca",
+                    "-e",
+                    json.dumps(extra_vars),
+                ]
+                if check_mode:
+                    cmd.append("--check")
+                return subprocess.run(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+
+            # 1. Happy path + idempotency + real `ssh -G` verification.
+            happy_home = tmp_path / "home_happy"
+            happy_vars: dict[str, Any] = {
+                "ssh_config_default_user": "root",
+                "ssh_config_host_overrides": [
+                    {
+                        "hosts": [
+                            "nas-prod-0.internal.klaus.geniroh.com",
+                            "frigate.internal.klaus.geniroh.com",
+                        ],
+                        "user": "geniroh",
+                    },
+                    {
+                        "hosts": [
+                            "*.internal.klaus.geniroh.com",
+                            "!watt.internal.klaus.geniroh.com",
+                        ],
+                        "user": "ops",
+                    },
+                ],
+            }
+            first = run_play(happy_home, happy_vars)
+            self.assertEqual(
+                first.returncode,
+                0,
+                f"Happy path failed:\n{first.stdout}\n{first.stderr}",
+            )
+            cfg_path = happy_home / ".ssh" / "config"
+            self.assertTrue(cfg_path.is_file())
+            self.assertEqual(
+                self._ssh_resolve(cfg_path, "nas-prod-0.internal.klaus.geniroh.com")[
+                    "user"
+                ],
+                ["geniroh"],
+            )
+            self.assertEqual(
+                self._ssh_resolve(cfg_path, "other.internal.klaus.geniroh.com")["user"],
+                ["ops"],
+            )
+            self.assertEqual(
+                self._ssh_resolve(cfg_path, "watt.internal.klaus.geniroh.com")["user"],
+                ["root"],
+            )
+            self.assertEqual(
+                self._ssh_resolve(cfg_path, "curie.klaus.geniroh.com")["user"],
+                ["root"],
+            )
+
+            second = run_play(happy_home, happy_vars)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertRegex(second.stdout, r"changed=0\b")
+
+            # Removing overrides transitions back cleanly.
+            cleared = run_play(
+                happy_home,
+                {"ssh_config_default_user": "root", "ssh_config_host_overrides": []},
+            )
+            self.assertEqual(cleared.returncode, 0, cleared.stdout + cleared.stderr)
+            self.assertEqual(
+                self._ssh_resolve(cfg_path, "nas-prod-0.internal.klaus.geniroh.com")[
+                    "user"
+                ],
+                ["root"],
+            )
+
+            # 2. Check mode succeeds without writing ~/.ssh/config.
+            check_home = tmp_path / "home_check"
+            check_res = run_play(check_home, happy_vars, check_mode=True)
+            self.assertEqual(
+                check_res.returncode,
+                0,
+                check_res.stdout + check_res.stderr,
+            )
+            self.assertFalse((check_home / ".ssh" / "config").exists())
+
+            # 3. Validation rejects malformed/negation-only/bare-* hosts and bad users.
+            invalid_cases: list[tuple[str, dict[str, Any]]] = [
+                (
+                    "negation-only-hosts",
+                    {
+                        "ssh_config_host_overrides": [
+                            {"hosts": ["!watt.klaus.geniroh.com"], "user": "geniroh"},
+                        ],
+                    },
+                ),
+                (
+                    "bare-wildcard",
+                    {
+                        "ssh_config_host_overrides": [
+                            {"hosts": ["*"], "user": "ops"},
+                        ],
+                    },
+                ),
+                (
+                    "malformed-bang",
+                    {
+                        "ssh_config_host_overrides": [
+                            {"hosts": ["!!nas.klaus.geniroh.com"], "user": "geniroh"},
+                        ],
+                    },
+                ),
+                (
+                    "leading-dash-host",
+                    {
+                        "ssh_config_host_overrides": [
+                            {"hosts": ["-evil.klaus.geniroh.com"], "user": "geniroh"},
+                        ],
+                    },
+                ),
+                (
+                    "leading-dash-default-user",
+                    {"ssh_config_default_user": "--tags"},
+                ),
+                (
+                    "dotdot-override-user",
+                    {
+                        "ssh_config_host_overrides": [
+                            {
+                                "hosts": ["nas-prod-0.internal.klaus.geniroh.com"],
+                                "user": "..",
+                            },
+                        ],
+                    },
+                ),
+            ]
+            invalid_home = tmp_path / "home_invalid"
+            for label, bad_vars in invalid_cases:
+                with self.subTest(invalid_case=label):
+                    res = run_play(invalid_home, bad_vars)
+                    self.assertNotEqual(
+                        res.returncode,
+                        0,
+                        f"Expected validation failure for {label}:\n{res.stdout}",
+                    )
+
+            # 4. Shadowing by an earlier `Host *` stanza fails cleanly with actionable message.
+            shadow_home = tmp_path / "home_shadow"
+            (shadow_home / ".ssh").mkdir(parents=True, mode=0o700)
+            (shadow_home / ".ssh" / "config").write_text(
+                "Host *\n  User shadowed_user\n",
+                encoding="utf-8",
+            )
+            shadow_res = run_play(
+                shadow_home,
+                {
+                    "ssh_config_host_overrides": [
+                        {
+                            "hosts": ["nas-prod-0.internal.klaus.geniroh.com"],
+                            "user": "geniroh",
+                        },
+                    ],
+                },
+            )
+            self.assertNotEqual(
+                shadow_res.returncode,
+                0,
+                f"Expected shadowing check to fail:\n{shadow_res.stdout}",
+            )
+            combined = shadow_res.stdout + shadow_res.stderr
+            self.assertIn("shadowed_user", combined)
+            self.assertIn("shadowing", combined)
+
+            # 5. Additive prepended overrides (first-match-wins across overrides, as used by
+            #    CLI --host_user prepended onto site defaults) succeed when not shadowed externally.
+            additive_home = tmp_path / "home_additive"
+            additive_res = run_play(
+                additive_home,
+                {
+                    "ssh_config_host_overrides": [
+                        {
+                            "hosts": [
+                                "*.internal.klaus.geniroh.com",
+                                "!frigate.internal.klaus.geniroh.com",
+                            ],
+                            "user": "ops",
+                        },
+                        {
+                            "hosts": [
+                                "nas-prod-0.internal.klaus.geniroh.com",
+                                "frigate.internal.klaus.geniroh.com",
+                            ],
+                            "user": "geniroh",
+                        },
+                    ],
+                },
+            )
+            self.assertEqual(
+                additive_res.returncode,
+                0,
+                f"Expected additive prepended overrides to pass:\n{additive_res.stdout}\n{additive_res.stderr}",
+            )
+            additive_cfg = additive_home / ".ssh" / "config"
+            self.assertEqual(
+                self._ssh_resolve(
+                    additive_cfg,
+                    "nas-prod-0.internal.klaus.geniroh.com",
+                )["user"],
+                ["ops"],
+            )
+            self.assertEqual(
+                self._ssh_resolve(
+                    additive_cfg,
+                    "frigate.internal.klaus.geniroh.com",
+                )["user"],
+                ["geniroh"],
+            )
+
+            # 6. Self-negated override stanza fails post-write verification loudly.
+            self_neg_home = tmp_path / "home_self_neg"
+            self_neg_res = run_play(
+                self_neg_home,
+                {
+                    "ssh_config_host_overrides": [
+                        {
+                            "hosts": [
+                                "nas-prod-0.internal.klaus.geniroh.com",
+                                "!nas-prod-0.internal.klaus.geniroh.com",
+                            ],
+                            "user": "geniroh",
+                        },
+                    ],
+                },
+            )
+            self.assertNotEqual(
+                self_neg_res.returncode,
+                0,
+                f"Expected self-negated literal override to fail:\n{self_neg_res.stdout}",
+            )
+
+            # 7. Missing `ssh` binary is handled gracefully when PQC KEX probing is disabled.
+            no_ssh_home = tmp_path / "home_no_ssh"
+            no_ssh_bin = tmp_path / "no_ssh_bin"
+            no_ssh_bin.mkdir()
+            for tool in ("sh", "mkdir", "rm", "chmod", "env", "python3"):
+                resolved_tool = shutil.which(tool)
+                if resolved_tool is not None:
+                    (no_ssh_bin / tool).symlink_to(resolved_tool)
+            self.assertIsNone(shutil.which("ssh", path=str(no_ssh_bin)))
+            no_ssh_env = os.environ.copy()
+            no_ssh_env.update(
+                {
+                    "HOME": str(no_ssh_home),
+                    "PATH": str(no_ssh_bin),
+                    "ANSIBLE_ROLES_PATH": str(roles_dir),
+                    "ANSIBLE_COLLECTIONS_PATH": str(tmp_path / "collections"),
+                    "ANSIBLE_LOCAL_TEMP": str(tmp_path / "ansible_tmp"),
+                    "ANSIBLE_REMOTE_TEMP": str(tmp_path / "ansible_tmp"),
+                    "ANSIBLE_RETRY_FILES_ENABLED": "false",
+                    "ANSIBLE_DEPRECATION_WARNINGS": "false",
+                },
+            )
+            no_ssh_home.mkdir(parents=True, exist_ok=True)
+            no_ssh_res = subprocess.run(
+                [
+                    ansible_playbook,
+                    "-i",
+                    "localhost,",
+                    str(playbook),
+                    "--tags",
+                    "accept_host_ca",
+                    "-e",
+                    json.dumps(
+                        {
+                            "pqc_kex_policy": "disabled",
+                            "ssh_config_host_overrides": [
+                                {
+                                    "hosts": ["nas-prod-0.internal.klaus.geniroh.com"],
+                                    "user": "geniroh",
+                                },
+                            ],
+                        },
+                    ),
+                ],
+                env=no_ssh_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(
+                no_ssh_res.returncode,
+                0,
+                f"Expected missing ssh binary to degrade gracefully:\n{no_ssh_res.stdout}\n{no_ssh_res.stderr}",
+            )

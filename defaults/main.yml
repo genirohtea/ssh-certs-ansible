@@ -30,18 +30,33 @@ user_key_type: "ed25519"
 host_key_path: "/etc/ssh/ssh_host_ed25519_key"
 
 # Default SSH login user emitted in the primary `Host {{ domain }}` stanza
-# written to `~/.ssh/config` by `accept_host_ca`.
+# written to `~/.ssh/config` by `accept_host_ca`. Must start with an ASCII
+# alphanumeric character or `_` (`^[A-Za-z0-9_][A-Za-z0-9._-]*$`).
+# NOTE: Because `accept_host_ca` appends its managed block at EOF, any earlier
+# `Host` stanza in `~/.ssh/config` that sets `User` (such as a top-level
+# `Host *`) will shadow both `ssh_config_host_overrides` and
+# `ssh_config_default_user`. Keep catch-all `Host *` stanzas at the bottom.
 ssh_config_default_user: "root"
 
 # Optional ordered list of per-host `User` overrides emitted inside the same
-# managed block immediately BEFORE `Host {{ domain }}`. Because OpenSSH uses
-# first-match-wins per option, matching hosts get their overridden `User` while
-# still inheriting `StrictHostKeyChecking`, `CertificateFile`, `IdentityFile`,
-# KEX/PQC directives, and multiplexing settings from `Host {{ domain }}`.
+# managed block immediately BEFORE `Host {{ domain }}`.
 #
-# Each entry must be a mapping with:
-#   hosts: non-empty list of OpenSSH Host pattern tokens (no whitespace/newlines)
-#   user:  SSH login username (no whitespace/newlines)
+# OpenSSH precedence & matching rules to keep in mind:
+#   - First-match-wins: earlier overrides take precedence over later overrides
+#     and over `Host {{ domain }}`. Earlier stanzas above the managed block
+#     (such as a top-level `Host *` with `User`) will shadow these overrides;
+#     `accept_host_ca` runs a read-only `ssh -G` verification check on literal
+#     (non-wildcard, non-negated) override hosts and fails loudly if shadowed.
+#   - Case-sensitive: OpenSSH `Host` pattern matching is case-sensitive.
+#   - Option inheritance: only hosts that also match `{{ domain }}` inherit
+#     `StrictHostKeyChecking`, `CertificateFile`, `IdentityFile`, KEX/PQC
+#     directives, and multiplexing settings from `Host {{ domain }}`.
+#
+# Each entry must be a mapping with only:
+#   hosts: non-empty list of OpenSSH Host pattern tokens with at least one
+#          positive (non-negated) pattern, no bare `*`, no leading `-`, an
+#          optional single leading `!` for exclusions, and no whitespace/newlines
+#   user:  SSH login username (`^[A-Za-z0-9_][A-Za-z0-9._-]*$`, no whitespace/newlines)
 #
 # Example:
 #   ssh_config_host_overrides:
